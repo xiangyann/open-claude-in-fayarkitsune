@@ -34,4 +34,4 @@ The extension updates itself, but waits until no tool is running, so an update d
 
 ## Several Claude sessions
 
-Several Claude sessions can share the one Firefox. The first session's server becomes the "primary" (it owns the port), and the others connect through it as clients; if the primary quits, one of them takes over. Each session's calls are kept apart: a cancel or a screenshot baseline belongs to the session that made it.
+Several Claude sessions can share the one Firefox. The first session's server becomes the "primary" (it owns the port), and the others connect through it as clients; if the primary quits, one of them takes over. Each session's calls are kept apart: a cancel, a recording or a screenshot baseline belongs to the session that made it.

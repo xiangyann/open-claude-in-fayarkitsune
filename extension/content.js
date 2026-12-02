@@ -300,7 +300,7 @@
 
   // The text under a node, into `parts`: elements that are blocks are kept
   // apart, and open shadow roots are read too.
-  function collectText(node, parts) {
+  function collectText(node, parts, between = " ") {
     if (node.nodeType === 3) {
       parts.push(node.data);
       return;
@@ -308,14 +308,15 @@
     const tag = node.localName || "";
     if (SKIPPED_TEXT.has(tag) || node === glowHost) return;
     const block = BLOCK_TAG.test(tag);
-    if (block) parts.push(" ");
+    if (block) parts.push(between);
     const assigned = tag === "slot" ? node.assignedNodes() : [];
     const children = node.shadowRoot?.childNodes ?? (assigned.length ? assigned : node.childNodes);
-    for (const child of children) collectText(child, parts);
-    if (block) parts.push(" ");
+    for (const child of children) collectText(child, parts, between);
+    if (block) parts.push(between);
   }
 
-  function getPageText() {
+  // The element whose text is the page's content.
+  function pageTextSource() {
     const selectors = [
       "article",
       "main",
@@ -338,8 +339,11 @@
         break;
       }
     }
-    if (!source) source = document.body;
+    return source || document.body;
+  }
 
+  function getPageText() {
+    const source = pageTextSource();
     const title = document.title || "";
     const url = location.href;
     const tag = source.tagName.toLowerCase();
@@ -353,6 +357,85 @@
       title, url, sourceTag: tag,
       text: text.substring(0, TEXT_LIMIT),
       fullLength: text.length,
+    });
+  }
+
+  // Pages that only render what's on screen (long documents, feeds, chats)
+  // are read by scrolling through them a screen at a time, from the top: each
+  // line is kept the first time it shows, and the page is scrolled back to
+  // where it was. At most PAGE_TEXT_SCREENS screens, in the time the call has.
+  const PAGE_TEXT_SCREENS = 60;
+
+  // What scrolls the content: of the boxes that scroll, around it or in it,
+  // the one that hides the most (a page around a long list hides a little of
+  // itself, the list a lot), and not a small one, like a code block.
+  function textScroller(source) {
+    const scrolls = (el) => {
+      if (el.scrollHeight <= el.clientHeight + 10) return false;
+      return el === document.scrollingElement || /auto|scroll|overlay/.test(getComputedStyle(el).overflowY);
+    };
+    let best = document.scrollingElement;
+    let bestHidden = scrolls(best) ? best.scrollHeight - best.clientHeight : 0;
+    const consider = (el) => {
+      if (el.clientHeight < 100 || el.clientWidth < 200) return;
+      const hidden = el.scrollHeight - el.clientHeight;
+      if (hidden > bestHidden && scrolls(el)) {
+        best = el;
+        bestHidden = hidden;
+      }
+    };
+    for (let el = source; el && el !== document.documentElement; el = el.parentElement) consider(el);
+    const inside = source.querySelectorAll("*");
+    for (let i = 0; i < inside.length && i < 5000; i++) consider(inside[i]);
+    return best;
+  }
+
+  async function getPageTextScrolling(msg) {
+    const source = pageTextSource();
+    const scroller = textScroller(source);
+    const root = scroller === document.scrollingElement;
+    const where = () => (root ? window.scrollY : scroller.scrollTop);
+    const goTo = (y) => (root ? window.scrollTo(window.scrollX, y) : (scroller.scrollTop = y));
+    const screen = (root ? window.innerHeight : scroller.clientHeight) * 0.85;
+    const start = where();
+    const seen = new Set();
+    const lines = [];
+    const collect = () => {
+      const parts = [];
+      collectText(source, parts, "\n");
+      for (const line of parts.join("").split("\n")) {
+        const text = line.replace(/\s+/g, " ").trim();
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          lines.push(text);
+        }
+      }
+    };
+    const until = Date.now() + Math.max(0, timeFor(msg) - 500);
+    let screens = 0;
+    let reachedEnd = false;
+    try {
+      goTo(0);
+      await sleep(300);
+      while (screens < PAGE_TEXT_SCREENS && Date.now() < until) {
+        collect();
+        screens++;
+        const before = where();
+        goTo(before + screen);
+        await sleep(250);
+        if (where() <= before + 1) {
+          reachedEnd = true;
+          break;
+        }
+      }
+      collect();
+    } finally {
+      goTo(start);
+    }
+    const text = lines.join("\n");
+    return JSON.stringify({
+      title: document.title || "", url: location.href, sourceTag: source.tagName.toLowerCase(),
+      text: text.substring(0, TEXT_LIMIT), fullLength: text.length, screens, reachedEnd,
     });
   }
 
@@ -1196,6 +1279,20 @@
     fireBoth(el, "move", init);
   }
 
+  // The mouse leaves what it's over, toward `toward`: leave events for what
+  // isn't also around `toward`, as a real move there would fire.
+  function leaveHovered(init, toward) {
+    const from = hovered?.isConnected ? hovered : null;
+    hovered = null;
+    if (!from) return;
+    const around = new Set();
+    for (let node = toward; node; node = parentOf(node)) around.add(node);
+    fireBoth(from, "out", { ...init, relatedTarget: toward });
+    for (let node = from; node && !around.has(node); node = parentOf(node)) {
+      fireBoth(node, "leave", { ...init, bubbles: false, cancelable: false, composed: false, relatedTarget: toward });
+    }
+  }
+
   // A press of the button; whether the page let it go ahead. A page that
   // cancels pointerdown gets no mousedown, as with a real mouse, but the press
   // still counts.
@@ -1524,6 +1621,10 @@
     }
 
     if (msg.type === "getPageText") {
+      if (msg.scroll) {
+        getPageTextScrolling(msg).then((result) => sendResponse({ result }), (e) => sendResponse(failure(e)));
+        return true;
+      }
       const result = getPageText();
       sendResponse({ result });
       return true;
@@ -1578,6 +1679,7 @@
       const presses = button === "left" || button === undefined ? clickCount || 1 : 1;
       (async () => {
         let target = el;
+        let tooltipCleared = false;
         if (speed) {
           const since = Date.now();
           // Time kept for the pauses around the presses, at their longest.
@@ -1588,7 +1690,26 @@
           // What's there now: the page may have changed under the mouse.
           target = elementAtPoint(x, y) || el;
         } else {
-          moveMouseTo(el, mouseInit(x, y, modifiers));
+          // A tooltip left from an earlier hover can be over the element
+          // Claude clicks by ref (clearTooltip: see the background): the mouse
+          // leaves what it was over, toward the tooltip, and once the page has
+          // taken the tooltip down, the click goes to what's there. Not when
+          // what's hovered is in the tooltip (a hover card Claude works in),
+          // nor for a click at a point, which may be meant for the tooltip.
+          const tooltip = msg.clearTooltip && hovered?.isConnected ? el.closest?.('[role="tooltip"]') : null;
+          if (tooltip && !tooltip.contains(hovered)) {
+            leaveHovered(mouseInit(x, y, modifiers), tooltip);
+            await sleep(80);
+            tooltipCleared = true;
+            const now = elementAtPoint(x, y);
+            if (now && frameOf(now) !== null) {
+              // A frame was under it: the click goes into the frame.
+              sendResponse({ intoFrame: { frameId: frameOf(now), ...pointInFrame(now, x, y) }, tooltipCleared });
+              return;
+            }
+            if (now) target = now;
+          }
+          moveMouseTo(target, mouseInit(x, y, modifiers));
           mouseAt = { x, y };
         }
         const newTab = watchForNewTabLink();
@@ -1622,8 +1743,11 @@
         // Nothing under the point but the page itself: likely not what was
         // meant, though the page did get a click.
         const missed = target === document.documentElement || target === document.body;
+        // Whether the click reached the element of the ref it was for.
+        const meant = msg.ref ? resolveRef(msg.ref) : null;
         sendResponse({
           hit: describeElement(target),
+          ...(tooltipCleared ? { tooltipCleared, reachedRef: !!meant?.contains(target) } : {}),
           ...(url ? { openInNewTab: url } : {}),
           ...(missed ? { missed: target.localName } : {}),
         });

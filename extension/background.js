@@ -32,6 +32,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     stateReady.then(() => {
       if (pruneJournal()) saveJournal();
     });
+    pruneGifRecordings();
   }
 });
 
@@ -316,6 +317,7 @@ function isControlledNow(tabId) {
 function forgetTab(tabId) {
   networkRequests.delete(tabId);
   pageOrigins.delete(tabId);
+  dropGifFrames(tabId);
   releasePage(tabId);
 }
 
@@ -964,6 +966,7 @@ function pageMessage(tabId, request, message, frameId = 0) {
 async function pointMessage(tabId, request, message, frameId = 0) {
   let target = frameId;
   let sent = message;
+  let tooltipCleared = false;
   for (let hops = 0; hops < MAX_FRAME_DEPTH; hops++) {
     let resp;
     try {
@@ -974,8 +977,9 @@ async function pointMessage(tabId, request, message, frameId = 0) {
     }
     if (!resp?.intoFrame) {
       if (resp?.hit) debugEvent("input", tabId, `${message.type} in frame ${target}: ${resp.hit}`);
-      return { ...resp, frameId: target };
+      return { ...resp, frameId: target, ...(tooltipCleared ? { tooltipCleared } : {}) };
     }
+    if (resp.tooltipCleared) tooltipCleared = true;
     const { frameId: inner, ...points } = resp.intoFrame;
     debugEvent("input", tabId, `${message.type}: into frame ${inner}`);
     target = inner;
@@ -1449,6 +1453,271 @@ const CLICKS = {
   triple_click: { button: "left", count: 3, verb: "Triple-clicked" },
 };
 
+// --- GIF recordings (gif_creator) ---
+// While a Claude session records, each action it takes in a tab, and each
+// screenshot, adds a frame: a picture of the tab after it, with what the
+// action was, for the overlays drawn on export. Frames stay in memory, as the
+// JPEGs screenshots are, until cleared: at most GIF_MAX_FRAMES. Export draws
+// them at most GIF_MAX_WIDTH wide and encodes the GIF here (lib/gif.js).
+const GIF_MAX_FRAMES = 80;
+const GIF_MAX_WIDTH = 800;
+const GIF_SETTLE_MS = 300; // after an action, before its picture
+const GIF_FRAME_MS = 1000;
+const GIF_LAST_FRAME_MS = 2500;
+const GIF_IDLE_MS = 60 * 60 * 1000; // a recording untouched this long is dropped
+const gifRecordings = new Map(); // session -> { recording, frames: [{ tabId, base64, label, click, drag }], dropped, at }
+
+// Recordings untouched for an hour go (a session that went away keeps none).
+function pruneGifRecordings() {
+  for (const [session, rec] of gifRecordings) {
+    if (Date.now() - rec.at > GIF_IDLE_MS) gifRecordings.delete(session);
+  }
+}
+
+// A tab Claude can't use anymore (taken back by the user, say): its frames
+// leave the recordings too.
+function dropGifFrames(tabId) {
+  for (const rec of gifRecordings.values()) rec.frames = rec.frames.filter((frame) => frame.tabId !== tabId);
+}
+
+function gifLabel(action, args) {
+  switch (action) {
+    case "left_click": return "Click";
+    case "right_click": return "Right-click";
+    case "double_click": return "Double-click";
+    case "triple_click": return "Triple-click";
+    case "hover": return "Hover";
+    case "left_click_drag": return "Drag";
+    case "scroll": return `Scroll ${args.scroll_direction || "down"}`;
+    case "scroll_to": return "Scroll to";
+    case "wait": return `Wait ${Math.min(args.duration ?? 1, 30)} s`;
+    // Not what was typed, nor single keys, which can spell it: a password.
+    case "type": return `Type ${[...(args.text || "")].length} characters`;
+    case "key": {
+      const keys = (args.text || "").split(" ").filter(Boolean);
+      return keys.every((key) => key.length > 1) ? `Press ${keys.join(" ").slice(0, 30)}` : `Press ${keys.length} key${keys.length === 1 ? "" : "s"}`;
+    }
+    default: return "";
+  }
+}
+
+// After a tool that set request.gifStep (see runInTab): the frame, if the
+// session records. The picture the action took itself (a screenshot, a
+// scroll's), or one a moment after it, once the page shows what it did. No
+// picture (the tab went, the call ran out of time): no frame.
+async function addGifFrame(request, result) {
+  const step = request.gifStep;
+  const rec = gifRecordings.get(request.session);
+  if (!rec?.recording || result?.isError || !isControlledNow(step.tabId)) return;
+  if (rec.frames.length >= GIF_MAX_FRAMES) {
+    rec.dropped++;
+    return;
+  }
+  let base64 = result?.content?.find((item) => item?.type === "image")?.data;
+  if (!base64) {
+    // A picture of its own would take the answer past the call's time.
+    if (Date.now() > request.deadline - 3000) return;
+    try {
+      await sleep(GIF_SETTLE_MS);
+      ({ base64 } = await takeScreenshot(step.tabId, request, { keep: false }));
+    } catch {
+      return;
+    }
+  }
+  if (gifRecordings.get(request.session) !== rec || !rec.recording) return;
+  if (rec.frames.length >= GIF_MAX_FRAMES) {
+    rec.dropped++;
+    return;
+  }
+  rec.frames.push({ tabId: step.tabId, base64, label: step.label || "", click: step.click || null, drag: step.drag || null });
+  rec.at = Date.now();
+}
+
+function base64ToBytes(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+// The file name a GIF is given: the one asked for, as a plain name, or one
+// with the time in it.
+function gifFilename(name) {
+  const plain = String(name || "").split(/[\\/]/).pop().replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^\.+/, "").trim().slice(0, 100);
+  const file = plain || `recording-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  return /\.gif$/i.test(file) ? file : `${file}.gif`;
+}
+
+let gifWatermarkImage = null;
+async function gifWatermark() {
+  gifWatermarkImage ||= await createImageBitmap(await (await fetch(chrome.runtime.getURL("icons/icon48.png"))).blob());
+  return gifWatermarkImage;
+}
+
+// Draws the frames with their overlays and encodes the GIF, in two passes
+// over the frames (the palette, then the frames), so that only one picture
+// is decoded at a time. All frames take the first one's size.
+async function encodeRecording(frames, options, request) {
+  const o = {
+    showClickIndicators: true, showDragPaths: true, showActionLabels: true,
+    showProgressBar: true, showWatermark: true, quality: 10, ...options,
+  };
+  const step = Math.min(30, Math.max(1, Math.round(Number(o.quality) || 10)));
+  const goOn = () => {
+    if (request.cancelled) throw new Error("the call was cancelled");
+    if (Date.now() > request.deadline - 2000) {
+      throw new Error("it would take longer than a tool call may: record fewer frames, or export with a higher quality number");
+    }
+  };
+  const decode = (base64) => createImageBitmap(new Blob([base64ToBytes(base64)], { type: "image/jpeg" }));
+  const first = await decode(frames[0].base64);
+  const scale = Math.min(1, GIF_MAX_WIDTH / first.width);
+  const width = Math.max(1, Math.round(first.width * scale));
+  const height = Math.max(1, Math.round(first.height * scale));
+  first.close();
+  const canvas = new OffscreenCanvas(width, height);
+  const g = canvas.getContext("2d", { willReadFrequently: true });
+  const watermark = o.showWatermark ? await gifWatermark().catch(() => null) : null;
+  const ORANGE = "#f97316";
+  const draw = async (frame, i) => {
+    const picture = await decode(frame.base64);
+    const s = Math.min(width / picture.width, height / picture.height);
+    const dx = (width - picture.width * s) / 2;
+    const dy = (height - picture.height * s) / 2;
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, width, height);
+    g.drawImage(picture, dx, dy, picture.width * s, picture.height * s);
+    picture.close();
+    // A frame's points are in the pixels of its own picture.
+    const at = ([x, y]) => [dx + x * s, dy + y * s];
+    if (o.showDragPaths && frame.drag?.[0] && frame.drag?.[1]) {
+      const [sx, sy] = at(frame.drag[0]);
+      const [ex, ey] = at(frame.drag[1]);
+      g.strokeStyle = g.fillStyle = "#ef4444";
+      g.lineWidth = 3;
+      g.beginPath();
+      g.moveTo(sx, sy);
+      g.lineTo(ex, ey);
+      g.stroke();
+      const angle = Math.atan2(ey - sy, ex - sx);
+      g.beginPath();
+      g.moveTo(ex, ey);
+      g.lineTo(ex - 14 * Math.cos(angle - 0.45), ey - 14 * Math.sin(angle - 0.45));
+      g.lineTo(ex - 14 * Math.cos(angle + 0.45), ey - 14 * Math.sin(angle + 0.45));
+      g.closePath();
+      g.fill();
+    }
+    if (o.showClickIndicators && frame.click) {
+      const [x, y] = at(frame.click);
+      g.beginPath();
+      g.arc(x, y, 14, 0, Math.PI * 2);
+      g.fillStyle = "rgba(249, 115, 22, 0.3)";
+      g.fill();
+      g.lineWidth = 3;
+      g.strokeStyle = ORANGE;
+      g.stroke();
+    }
+    if (o.showActionLabels && frame.label) {
+      const text = `${i + 1}/${frames.length}  ${frame.label}`;
+      g.font = "bold 14px sans-serif";
+      g.fillStyle = "rgba(0, 0, 0, 0.75)";
+      g.fillRect(8, 8, g.measureText(text).width + 16, 26);
+      g.fillStyle = "#ffffff";
+      g.textBaseline = "middle";
+      g.fillText(text, 16, 21);
+    }
+    if (o.showProgressBar) {
+      g.fillStyle = ORANGE;
+      g.fillRect(0, height - 4, (width * (i + 1)) / frames.length, 4);
+    }
+    if (watermark) {
+      g.globalAlpha = 0.7;
+      g.drawImage(watermark, width - 32, height - 36, 24, 24);
+      g.globalAlpha = 1;
+    }
+    return g.getImageData(0, 0, width, height).data;
+  };
+  const hist = gifHistogram();
+  for (let i = 0; i < frames.length; i++) {
+    goOn();
+    gifSample(hist, await draw(frames[i], i), step, width);
+  }
+  const palette = gifPalette(hist, 255);
+  const index = gifIndexer(palette);
+  const writer = new GifWriter(width, height, palette.palette);
+  for (let i = 0; i < frames.length; i++) {
+    goOn();
+    writer.frame(index(await draw(frames[i], i)), i === frames.length - 1 ? GIF_LAST_FRAME_MS : GIF_FRAME_MS);
+  }
+  return { bytes: writer.finish(), width, height };
+}
+
+// --- Page loads a click or a key starts ---
+// A click or a key can start loading another page. The result waits for it
+// (a screenshot right after would show the old page going): briefly for the
+// load to start, a few seconds for it to finish.
+const NAV_START_MS = 300;
+const NAV_LOAD_MS = 5000;
+
+// Starts watching the tab; the function returned waits as above and says
+// what happened ("" if nothing loaded). Unasked, it stops watching by itself.
+function watchNavigation(tabId, request) {
+  let started = false;
+  let loaded = false;
+  let gone = false;
+  let url = "";
+  let wake = () => {};
+  const updated = (id, info, tab) => {
+    if (id !== tabId) return;
+    if (info.status === "loading") started = true;
+    if (info.url) url = info.url;
+    if (started && info.status === "complete") {
+      loaded = true;
+      url = tab.url || url;
+    }
+    if (started) wake();
+  };
+  const removed = (id) => {
+    if (id !== tabId) return;
+    gone = true;
+    wake();
+  };
+  const stop = () => {
+    chrome.tabs.onUpdated.removeListener(updated);
+    chrome.tabs.onRemoved.removeListener(removed);
+    clearTimeout(expiry);
+  };
+  chrome.tabs.onUpdated.addListener(updated);
+  chrome.tabs.onRemoved.addListener(removed);
+  // (Until the call's own end: a long run of keys comes first.)
+  const expiry = setTimeout(stop, Math.max(0, request.deadline - Date.now()) + 1000);
+  const until = (ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, ms));
+    wake = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+  return async (request, { expect = true } = {}) => {
+    try {
+      if (!started && expect) await until(NAV_START_MS);
+      if (!started || gone) return "";
+      const end = Date.now() + Math.max(0, Math.min(NAV_LOAD_MS, request.deadline - Date.now() - 2000));
+      while (!loaded && !gone && Date.now() < end) await until(end - Date.now());
+      if (gone) return "";
+      return loaded ? `. A page loaded: ${url}` : `. A page is still loading${url ? `: ${url}` : ""}`;
+    } finally {
+      stop();
+    }
+  };
+}
+
 // --- Tool handlers ---
 // Handlers that take a tabId run only after handleToolRequest has checked
 // that Claude may use the tab; they get { tab, kind } from tabControl.
@@ -1680,6 +1949,7 @@ const toolHandlers = {
       `Navigated to ${tab.url}${loading}${busyNote}.\n## Pages\n` +
       tabs.map((t, i) => `${i + 1}: ${t.url}${t.id === current ? " [selected]" : ""}`).join("\n");
 
+    request.gifStep = { tabId: current, label: `Go to ${URL.canParse(tab.url) ? new URL(tab.url).host || tab.url : tab.url}` };
     return textResult(text);
   },
 
@@ -1710,6 +1980,7 @@ const toolHandlers = {
     let point = coordinate ? toPage(coordinate) : null; // in the page
     let startFrame = 0;
     let refNote = "";
+    let coveredBy = null; // what was on top of the ref's element when it was located
     if (args.ref && !coordinate && (action in CLICKS || action === "hover" || action === "scroll")) {
       startFrame = refFrame(args.ref);
       const resp = await inPage({ type: "locateRef", ref: args.ref }, startFrame);
@@ -1719,14 +1990,30 @@ const toolHandlers = {
       point = [loc.x, loc.y];
       coordinate = point.map((v) => Math.round(v * view.fit));
       if (loc.scrolled) refNote += ` (scrolled ${args.ref} into view first)`;
-      if (loc.coveredBy) {
-        refNote += `. Note: ${loc.coveredBy} is on top of ${args.ref} at that point, so it received the input instead`;
-      }
+      coveredBy = loc.coveredBy || null;
     }
+    // That got the input instead. A click by ref asks the page to take a
+    // tooltip there down first (see content.js): then what it reached says.
+    const coveredNote = (resp) => {
+      if (!coveredBy || resp?.reachedRef) return "";
+      const got = resp?.tooltipCleared ? resp.hit : coveredBy;
+      return `. Note: ${got} is on top of ${args.ref} at that point, so it received the input instead`;
+    };
     // Where the result says it acted: a frame's coordinates aren't the page's.
     const at = startFrame ? `on ${args.ref}` : coordinate ? `at (${coordinate[0]}, ${coordinate[1]})` : "";
 
     const modifiers = modifierBits(args.modifiers);
+
+    // While the session records (gif_creator), the action becomes a frame
+    // (see runInTab). A zoom pictures a region, not the tab: none.
+    if (action !== "zoom") {
+      request.gifStep = {
+        tabId,
+        label: gifLabel(action, args),
+        click: (action in CLICKS || action === "hover") && !startFrame ? coordinate : null,
+        drag: action === "left_click_drag" ? [args.start_coordinate, coordinate] : null,
+      };
+    }
 
     switch (action) {
       case "screenshot": {
@@ -1759,10 +2046,12 @@ const toolHandlers = {
       case "triple_click": {
         if (!coordinate) return errorResult(`Error: coordinate or ref is required for ${action}`);
         const { button, count, verb } = CLICKS[action];
+        const settle = watchNavigation(tabId, request);
         const resp = await atPoint({
           type: "dispatchMouseClick",
           x: point[0], y: point[1],
           button, clickCount: count, modifiers,
+          ...(coveredBy ? { clearTooltip: true, ref: args.ref } : {}),
         }, startFrame);
         if (resp.outside) return outside(...coordinate);
         if (resp.error) return errorResult(`Error: ${resp.error}`);
@@ -1777,7 +2066,8 @@ const toolHandlers = {
         const missed = resp.missed
           ? `. Nothing was there but the page itself (<${resp.missed}>): if you meant an element, check its position in a new screenshot`
           : "";
-        return textResult(`${verb} ${at}${refNote}${opened}${missed}`);
+        const loaded = await settle(request, { expect: !resp.openInNewTab });
+        return textResult(`${verb} ${at}${refNote}${coveredNote(resp)}${opened}${missed}${loaded}`);
       }
 
       case "hover": {
@@ -1790,7 +2080,7 @@ const toolHandlers = {
         if (resp.outside) return outside(...coordinate);
         if (resp.error) return errorResult(`Error: ${resp.error}`);
         await sleep(200);
-        return textResult(`Hovered ${at}${refNote}`);
+        return textResult(`Hovered ${at}${refNote}${coveredNote()}`);
       }
 
       case "type": {
@@ -1886,6 +2176,7 @@ const toolHandlers = {
         const repeat = Math.min(args.repeat || 1, 100);
         const keys = args.text.split(" ").filter(Boolean);
         const total = repeat * keys.length;
+        const settle = watchNavigation(tabId, request);
         let pressed = 0;
         let submitted = false;
         const noDefault = new Set(); // keys that only reached the page's handlers
@@ -1931,11 +2222,12 @@ const toolHandlers = {
         }
         // A field changed by keys gets its change event, as after typing.
         await sendContentMessage(tabId, { type: "endTyping" }, 2000, frameId).catch(() => {});
+        const loaded = await settle(request, { expect: submitted });
         const notes = [
           ...(submitted ? [" (Enter submitted the form)"] : []),
           ...(noDefault.size ? [` (${[...noDefault].join(", ")} only reached the page's own key handlers: synthetic keys don't do what they do in Firefox itself, like copying or browser shortcuts)`] : []),
         ];
-        return textResult(`Pressed ${total} key${total > 1 ? "s" : ""}: ${args.text}${notes.join("")}`);
+        return textResult(`Pressed ${total} key${total > 1 ? "s" : ""}: ${args.text}${notes.join("")}${loaded}`);
       }
 
       case "scroll": {
@@ -2109,7 +2401,11 @@ const toolHandlers = {
   async get_page_text(args, control, request) {
     const { tabId } = args;
 
-    const resp = await sendContentMessage(tabId, { type: "getPageText" }, stepTimeout(request));
+    // Scrolling through the page takes what time the call has.
+    const scroll = args.scroll === true;
+    const timeout = scroll ? Math.max(1500, request.deadline - Date.now() - 1000) : stepTimeout(request);
+    const resp = await sendContentMessage(tabId, { type: "getPageText", scroll }, timeout);
+    if (resp?.error) return errorResult(`Error: ${resp.error}`);
     if (!resp?.result) return errorResult("Error: Could not extract page text");
 
     let data;
@@ -2121,6 +2417,9 @@ const toolHandlers = {
     let text = data.text;
     if (data.fullLength > text.length) {
       text += `\n… (cut at ${text.length} of ${data.fullLength} characters)`;
+    }
+    if (scroll) {
+      text += `\n… (read while scrolling through ${data.screens} screen${data.screens === 1 ? "" : "s"}${data.reachedEnd ? ", to the end" : ", not to the end: there may be more"}; repeated lines are shown once)`;
     }
     for (const { frame, resp: inner } of await askFrames(tabId, await shownFrames(tabId), { type: "getPageText" })) {
       try {
@@ -2304,16 +2603,52 @@ const toolHandlers = {
     return textResult(`The next confirm or prompt on this page itself (not in a frame) will be ${what}. Alerts are always acknowledged.`);
   },
 
-  async gif_creator(args) {
-    return errorResult("GIF recording isn't implemented in this extension.");
-  },
-
-  async shortcuts_list(args) {
-    return errorResult("Shortcuts aren't supported in this extension.");
-  },
-
-  async shortcuts_execute(args) {
-    return errorResult("Shortcuts aren't supported in this extension.");
+  // Records what the session does in its tabs, as frames, and exports them
+  // as a GIF (see "GIF recordings").
+  async gif_creator(args, control, request) {
+    const rec = gifRecordings.get(request.session);
+    if (rec) rec.at = Date.now();
+    const kept = (r) => `${r.frames.length} frame${r.frames.length === 1 ? "" : "s"}${r.dropped ? ` (${r.dropped} more weren't kept: at most ${GIF_MAX_FRAMES})` : ""}`;
+    switch (args.action) {
+      case "start_recording": {
+        pruneGifRecordings();
+        gifRecordings.set(request.session, { recording: true, frames: [], dropped: 0, at: Date.now() });
+        return textResult(
+          `Recording. Take a screenshot now, for the first frame: each screenshot, and each action in a tab (a click, typing, keys, scrolling, a drag, a wait, navigating), adds one, up to ${GIF_MAX_FRAMES}. When you're done, take a screenshot for the last frame, then stop_recording and export.`
+        );
+      }
+      case "stop_recording":
+        if (!rec?.recording) {
+          return errorResult(`Error: nothing is being recorded${rec ? ` (${kept(rec)} from before are kept: export or clear them)` : ""}. Start with start_recording.`);
+        }
+        rec.recording = false;
+        return textResult(`Stopped recording: ${kept(rec)}. Export them (export, with download: true), or discard them (clear).`);
+      case "clear":
+        gifRecordings.delete(request.session);
+        return textResult(rec ? `Discarded ${kept(rec)}.` : "There were no frames to discard.");
+      case "export": {
+        if (!rec?.frames.length) {
+          return errorResult("Error: there are no frames to export. Start a recording, take screenshots or act in a tab, then export.");
+        }
+        const drop = Array.isArray(args.coordinate) || Boolean(args.ref);
+        if (!drop && !args.download) {
+          return errorResult("Error: set download: true to save the GIF, or give coordinate (a drop target) or ref (a file input) to put it on the page.");
+        }
+        const { bytes, width, height } = await encodeRecording(rec.frames, args.options || {}, request);
+        const name = gifFilename(args.filename);
+        const about = `${name} (${rec.frames.length} frames, ${width}x${height}, ${Math.max(1, Math.round(bytes.length / 1024))} KB)`;
+        const data = bytesToBase64(bytes);
+        if (drop) {
+          const put = await putFiles({ tabId: args.tabId, ref: args.ref, coordinate: args.coordinate }, [{ name, type: "image/gif", data }], request);
+          if (!put.isError) addNote(put, `The GIF: ${about}.`);
+          return put;
+        }
+        // The MCP server saves it, and takes it out of the result.
+        return { content: [{ type: "text", text: `Exported ${about}.` }, { type: "image", data, mimeType: "image/gif" }] };
+      }
+      default:
+        return errorResult(`Error: unknown gif_creator action: ${args.action}`);
+    }
   },
 
   async switch_browser(args) {
@@ -2618,7 +2953,7 @@ const TAB_TOOLS = new Set([
   "navigate", "computer", "read_page", "get_page_text", "find", "form_input",
   "javascript_tool", "read_console_messages", "read_network_requests",
   "resize_window", "handle_dialog", "tabs_close_mcp", "tabs_release",
-  "set_tab_focus", "upload_image", "upload_files",
+  "set_tab_focus", "upload_image", "upload_files", "gif_creator",
 ]);
 // Of those, the ones that work inside the page.
 const PAGE_TOOLS = new Set([
@@ -2775,6 +3110,8 @@ async function runTool(tool, handler, args, request) {
 
 async function runInTab(tool, handler, args, request) {
   let finish = null;
+  // (An export of a GIF onto the page works in the page, as upload_image does.)
+  const pageTool = PAGE_TOOLS.has(tool) || (tool === "gif_creator" && args.action === "export" && Boolean(args.coordinate || args.ref));
   // Why a tool can't work in the tab as it is now, if there's a reason.
   const refused = (control) => {
     if (!control.tab) {
@@ -2787,7 +3124,7 @@ async function runInTab(tool, handler, args, request) {
     }
     // A tab can still show an extension page (dragged into the group, or
     // opened by the user): only navigating away is allowed there.
-    if (PAGE_TOOLS.has(tool) && tool !== "navigate" && /^moz-extension:/i.test(control.tab.url || "")) {
+    if (pageTool && tool !== "navigate" && /^moz-extension:/i.test(control.tab.url || "")) {
       return errorResult(`Tab ${args.tabId} shows an extension page, which Claude can't use. Navigate it to a web page first.`);
     }
     return null;
@@ -2798,7 +3135,7 @@ async function runInTab(tool, handler, args, request) {
       control = await tabControl(args.tabId);
       const no = refused(control);
       if (no) return no;
-      if (PAGE_TOOLS.has(tool)) {
+      if (pageTool) {
         finish = await startPageWork(args.tabId, control.kind, request);
         // That waits seconds for a busy page. A lot can change meanwhile, and
         // nothing has happened yet: this is the moment to stop.
@@ -2829,6 +3166,8 @@ async function runInTab(tool, handler, args, request) {
       finish = null;
       result = await done(result);
     }
+    // (After finish: a result the user took the tab back during is no frame.)
+    if (request.gifStep) await addGifFrame(request, result);
     return result;
   } finally {
     // Cut short (an error, or the deadline): clean up without waiting on a
@@ -2850,7 +3189,7 @@ async function runInTab(tool, handler, args, request) {
 // running it again would answer the next one too.)
 const REPEATABLE_TOOLS = new Set([
   "tabs_context_mcp", "read_page", "get_page_text", "find", "resize_window", "update_plan",
-  "gif_creator", "shortcuts_list", "shortcuts_execute", "switch_browser", "set_tab_focus",
+  "switch_browser", "set_tab_focus",
   "get_config", "set_config",
   // (Even when it empties the log: run again, it shows what came since. Not
   // journaled, the log it returns isn't kept on disk.)
@@ -2868,6 +3207,9 @@ const runningRequests = new Map(); // request id -> its request (see handleToolR
 
 function isRepeatable(tool, args) {
   if (REPEATABLE_UNLESS_CLEARING.has(tool)) return !args.clear;
+  // (Recording again starts over just as well; an export put on the page
+  // would be put there twice.)
+  if (tool === "gif_creator") return !(args.action === "export" && (args.coordinate || args.ref));
   // (Its answer names the site the user is asked about: it must be there.)
   if (tool === "upload_files") return args.check === true;
   return REPEATABLE_TOOLS.has(tool) || (tool === "computer" && REPEATABLE_ACTIONS.has(args.action));

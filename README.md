@@ -17,7 +17,7 @@ Lets Claude Code and Claude Desktop drive Firefox: open tabs, read pages, click,
 |---|---|---|
 | **Domain blocklist** | 58 blocked domains (banking, crypto, Reddit, news, …) | None |
 | **Browser** | Chrome and Edge | Firefox |
-| **Tools** | Its MCP tools | The same 28 (GIF recording, saved shortcuts and switching browsers aren't available), plus tools for your own tabs, page dialogs, debugging and settings |
+| **Tools** | Its MCP tools | The same 27 (saved shortcuts and switching browsers aren't available), plus tools for your own tabs, page dialogs, debugging and settings |
 | **Automation** | Chrome DevTools Protocol | Firefox WebExtension APIs |
 
 More in [How it compares](docs/comparison.md), including what changed since the original Open Claude in Firefox.
@@ -51,9 +51,9 @@ Installing from source, permissions and upgrading: [Installation](docs/install.m
 | **Pages** | `navigate`, `read_page`, `get_page_text`, `find`, `javascript_tool`, `read_console_messages`, `read_network_requests` |
 | **Input** | `computer` (mouse, keyboard, screenshots), `form_input`, `handle_dialog`, `resize_window` |
 | **Files** | `upload_image`, `file_upload` (after you agree) |
-| **More** | `debug`, `get_config`, `set_config`, `update_plan` |
+| **More** | `browser_batch` (several calls in one), `gif_creator` (record a GIF), `debug`, `get_config`, `set_config`, `update_plan` |
 
-`gif_creator`, `shortcuts_list`, `shortcuts_execute` and `switch_browser` aren't available in Firefox, and say so. What each tool does, and its options: [Tools](docs/tools.md).
+`switch_browser` isn't available in Firefox, and says so. What each tool does, and its options: [Tools](docs/tools.md).
 
 Claude works in its own tab group, named **Claude**, in a window of its own. It can also use tabs you share with it, and only those: see [Claude's tabs and yours](docs/tabs.md).
 
@@ -69,7 +69,7 @@ Details: [Security](docs/security.md).
 ## More
 
 - [Installation](docs/install.md): releases, from source, permissions, upgrading
-- [Tools](docs/tools.md): every tool, screenshots, uploads, dialogs, settings
+- [Tools](docs/tools.md): every tool, screenshots, batches, GIFs, uploads, settings
 - [Claude's tabs and yours](docs/tabs.md): the tab group, sharing and handing over tabs, container add-ons
 - [How it works](docs/how-it-works.md): architecture, synthetic input, interrupted calls, several Claude sessions
 - [Security](docs/security.md)

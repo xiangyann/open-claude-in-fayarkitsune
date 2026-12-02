@@ -701,6 +701,14 @@ await start();
 
 // --- Helper to wrap tool results for MCP ---
 
+// Results that need the user's answer in the conversation, or say the user
+// said no (an upload, a handover): a batch stops at them (see runBatch).
+const batchStops = new WeakSet();
+const stopsBatch = (result) => {
+  batchStops.add(result);
+  return result;
+};
+
 function textResult(text) {
   return { content: [{ type: "text", text }] };
 }
@@ -777,9 +785,9 @@ async function requestHandover({ tabIds, reason, confirmed }, extra) {
   }
   const askInConversation = (why) => {
     for (const id of ids) handoverAskedInConversation.set(id, Date.now());
-    return textResult(
+    return stopsBatch(textResult(
       `${why} Ask the user in the conversation whether to move these tabs out of their window into Claude's own window. If they agree, call tabs_request_handover again with confirmed: true.`
-    );
+    ));
   };
 
   if (!canShowForm()) {
@@ -812,7 +820,7 @@ async function requestHandover({ tabIds, reason, confirmed }, extra) {
   for (const id of ids) handoverAskedInConversation.delete(id); // answered in the prompt
   if (signal?.aborted) return cancelled();
   if (answer.action !== "accept" || !answer.content?.move) {
-    return textResult("The user chose to keep the tabs where they are. They're still shared with you.");
+    return stopsBatch(textResult("The user chose to keep the tabs where they are. They're still shared with you."));
   }
   return callTool("tabs_handover", { tabIds: ids }, extra);
 }
@@ -912,7 +920,8 @@ async function requestFileUpload(args, extra) {
   const content = last?.type === "text"
     ? [...result.content.slice(0, -1), { ...last, text: `${last.text.replace(/\n+$/, "")}\n\n${seen.dialogs}` }]
     : [...result.content, { type: "text", text: seen.dialogs }];
-  return { ...result, content };
+  const withDialogs = { ...result, content };
+  return batchStops.has(result) ? stopsBatch(withDialogs) : withDialogs;
 }
 
 async function askToUpload({ paths, ref, tabId, confirmed }, extra, seen) {
@@ -1004,9 +1013,9 @@ async function askToUpload({ paths, ref, tabId, confirmed }, extra, seen) {
   // otherwise Claude could go on to confirm the upload itself.
   if (!canShowForm()) {
     uploadsAskedInConversation.set(asked, { at: Date.now(), stats });
-    return textResult(
+    return stopsBatch(textResult(
       `This app can't show a confirmation prompt. Ask the user in the conversation whether to upload ${files.join(", ")} to ${page}. If they agree, call file_upload again with the same arguments and confirmed: true.`
-    );
+    ));
   }
   let answer;
   try {
@@ -1029,9 +1038,9 @@ async function askToUpload({ paths, ref, tabId, confirmed }, extra, seen) {
     return failed(`The confirmation prompt didn't get an answer (${err.message}), so nothing was uploaded.`);
   }
   if (signal?.aborted) return failed("Cancelled; nothing was uploaded.");
-  if (answer.action !== "accept") return textResult("The user chose not to upload the files.");
+  if (answer.action !== "accept") return stopsBatch(textResult("The user chose not to upload the files."));
   if (!answer.content?.upload) {
-    return textResult('The user answered the prompt without ticking "Upload them", so nothing was uploaded.');
+    return stopsBatch(textResult('The user answered the prompt without ticking "Upload them", so nothing was uploaded.'));
   }
   return upload(stats);
 }
@@ -1057,6 +1066,88 @@ async function closeTabs({ tabId, tabIds }, extra) {
     content: [{ type: "text", text: `${summary}\n\n${context.content?.[0]?.text ?? ""}` }, ...(context.content || []).slice(1)],
     ...(closed.length ? {} : { isError: true }),
   };
+}
+
+// browser_batch: several tool calls in one, one after another, each as if
+// Claude had made it, until one fails. A progress notification after each
+// keeps an app that waits by progress from giving up on a long batch.
+const BATCH_MAX = 25;
+
+async function runBatch({ actions }, extra) {
+  const content = [];
+  const stop = (text) => ({ content: [...content, { type: "text", text }], isError: true });
+  if (actions.length > BATCH_MAX) return stop(`Error: at most ${BATCH_MAX} calls in a batch; this one has ${actions.length}.`);
+  for (let i = 0; i < actions.length; i++) {
+    const { name, input } = actions[i];
+    const label = `[${i + 1}/${actions.length}] ${name}${name === "computer" && input?.action ? ` ${input.action}` : ""}`;
+    const left = actions.length - i - 1;
+    const unrun = left ? ` The other ${left} weren't run.` : "";
+    if (extra?.signal?.aborted) return stop(`${label}: not run, the batch was cancelled.${unrun}`);
+    const tool = name === "browser_batch" ? null : toolRegistry.get(name);
+    if (!tool) {
+      return stop(`${label}: ${name === "browser_batch" ? "a batch can't contain another batch" : "there's no tool by that name"}.${unrun}`);
+    }
+    // A yes the user gave in the conversation comes between calls, never
+    // within one batch.
+    if (input?.confirmed === true && (name === "file_upload" || name === "tabs_request_handover")) {
+      return stop(`${label}: not run: confirmed: true is for after the user agreed in the conversation, so call ${name} on its own, not in a batch.${unrun}`);
+    }
+    const args = { ...(input || {}) };
+    coerceArgs(args);
+    const parsed = tool.schema.safeParse(args);
+    if (!parsed.success) {
+      const why = parsed.error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join("; ");
+      return stop(`${label}: invalid arguments (${why}).${unrun}`);
+    }
+    let result;
+    try {
+      result = await tool.handler(parsed.data, extra);
+    } catch (err) {
+      result = { ...textResult(`Error: ${err.message}`), isError: true };
+    }
+    const items = result?.content || [];
+    const first = items[0]?.type === "text" ? items[0] : null;
+    content.push({ type: "text", text: first ? `${label}\n${first.text}` : label }, ...(first ? items.slice(1) : items));
+    if (result?.isError) return stop(`Stopped: call ${i + 1} failed.${unrun}`);
+    if (batchStops.has(result)) return stop(`Stopped: call ${i + 1} needs the user's answer, or the user said no.${unrun}`);
+    const token = extra?._meta?.progressToken;
+    if (token !== undefined) {
+      extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: i + 1, total: actions.length } }).catch(() => {});
+    }
+  }
+  return { content };
+}
+
+// gif_creator's export with download: the GIF the extension made is written
+// to the Downloads folder (without one, to a folder of the extension's own),
+// under a name not taken yet, and the result says where instead of carrying
+// the GIF.
+const RECORDINGS_DIR = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "recordings");
+
+function saveGif(result) {
+  const image = result.content.find((item) => item.type === "image" && item.mimeType === "image/gif");
+  if (!image) return result;
+  const others = result.content.filter((item) => item !== image);
+  const text = others.find((item) => item.type === "text")?.text || "";
+  let stem = (/^Exported (.+)\.gif \(\d+ frames, /i.exec(text)?.[1] || `recording-${Date.now()}`).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_");
+  if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(stem)) stem = `recording-${stem}`;
+  const downloads = path.join(os.homedir(), "Downloads");
+  const dir = fs.existsSync(downloads) ? downloads : RECORDINGS_DIR;
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (let n = 0; ; n++) {
+      const file = path.join(dir, n ? `${stem} (${n}).gif` : `${stem}.gif`);
+      try {
+        fs.writeFileSync(file, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
+        return { ...result, content: [...others, { type: "text", text: `Saved to ${file}` }] };
+      } catch (err) {
+        if (err.code !== "EEXIST") fs.rmSync(file, { force: true }); // not half a GIF
+        if (err.code !== "EEXIST" || n >= 100) throw err;
+      }
+    }
+  } catch (err) {
+    return { content: [...others, { type: "text", text: `Error: the GIF wasn't saved: ${err.message}` }], isError: true };
+  }
 }
 
 // screenshot and zoom with save_to_disk: the images are written to a folder
@@ -1101,6 +1192,17 @@ const server = new McpServer(
   { instructions: SERVER_INSTRUCTIONS }
 );
 
+// Every tool by name, with its arguments' schema and its handler: browser_batch
+// runs them as Claude would call them.
+const toolRegistry = new Map();
+{
+  const register = server.tool.bind(server);
+  server.tool = (name, description, schema, handler) => {
+    toolRegistry.set(name, { schema: z.object(schema), handler });
+    return register(name, description, schema, handler);
+  };
+}
+
 // The first request a server sends has id 0, and the SDK's client ignores a
 // cancellation for id 0 (it reads the id as missing). A ping takes that id, so
 // that a handover prompt can always be withdrawn.
@@ -1108,24 +1210,24 @@ server.server.oninitialized = () => {
   server.server.ping().catch(() => {});
 };
 
+// Arguments some clients send as strings (arrays as JSON): made what the
+// schemas take, before they're checked.
+function coerceArgs(args) {
+  if (typeof args.tabId === "string") args.tabId = Number(args.tabId);
+  for (const key of ["coordinate", "start_coordinate", "region"]) {
+    if (typeof args[key] === "string") {
+      try { args[key] = JSON.parse(args[key]); } catch {}
+    }
+  }
+}
+
 // Pre-validation arg coercion
 {
   const origSetRequestHandler = server.server.setRequestHandler.bind(server.server);
   server.server.setRequestHandler = function(schema, handler) {
     return origSetRequestHandler(schema, async (request, extra) => {
       const args = request?.params?.arguments;
-      if (args) {
-        if (typeof args.tabId === "string") args.tabId = Number(args.tabId);
-        if (typeof args.coordinate === "string") {
-          try { args.coordinate = JSON.parse(args.coordinate); } catch {}
-        }
-        if (typeof args.start_coordinate === "string") {
-          try { args.start_coordinate = JSON.parse(args.start_coordinate); } catch {}
-        }
-        if (typeof args.region === "string") {
-          try { args.region = JSON.parse(args.region); } catch {}
-        }
-      }
+      if (args) coerceArgs(args);
       return handler(request, extra);
     });
   };
@@ -1249,6 +1351,18 @@ server.tool(
   }
 );
 
+server.tool(
+  "browser_batch",
+  "Run several browser tool calls in one round trip. Each item is {name, input}, where input is exactly what you'd pass to that tool on its own. They run one after another (not in parallel) and stop at the first error. Use it whenever you can predict two or more steps ahead, e.g. navigate, click a field, type, press Enter, take a screenshot. Screenshots and other images come back between the outputs; coordinates you give in a batch refer to the screenshot taken before it. Prompts for the user (file_upload, tabs_request_handover) still appear, and the batch stops when the user says no or has to be asked in the conversation. A batch can't contain another batch.",
+  {
+    actions: z.array(z.object({
+      name: z.string().describe("Tool name (e.g. computer, navigate, find, tabs_create_mcp)."),
+      input: z.record(z.string(), z.any()).optional().describe("That tool's input: the same as when calling it on its own (none for a tool that takes no arguments)."),
+    })).min(1).max(BATCH_MAX).describe(`The calls, in order (at most ${BATCH_MAX}). Example: [{"name":"navigate","input":{"url":"https://example.com","tabId":123}},{"name":"computer","input":{"action":"left_click","coordinate":[100,200],"tabId":123}},{"name":"computer","input":{"action":"type","text":"hello","tabId":123}},{"name":"computer","input":{"action":"screenshot","tabId":123}}]`),
+  },
+  async (args, extra) => runBatch(args, extra)
+);
+
 // 5. find
 server.tool(
   "find",
@@ -1278,6 +1392,7 @@ server.tool(
   "Extract raw text content from the page, prioritizing article content, and from the frames on it. Ideal for reading articles, blog posts, or other text-heavy pages. Returns plain text without HTML formatting. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
   {
     tabId: z.number().describe("Tab ID to extract text from. Must be a tab in the current group, or one the user shared with you. Use tabs_context_mcp first if you don't have a valid tab ID."),
+    scroll: z.boolean().optional().describe("true for pages that only show what's on screen and render the rest as you scroll (long documents in web apps, feeds, chat histories): the page is scrolled through from the top, a screen at a time (up to 60 screens, in the time a call has), the text gathered on the way, line by line, and the page scrolled back to where it was. A line that repeats is shown once. Without it, only what the page has rendered now is read."),
   },
   async (args, extra) => callTool("get_page_text", args, extra)
 );
@@ -1285,12 +1400,14 @@ server.tool(
 // 8. gif_creator
 server.tool(
   "gif_creator",
-  "Not available in this extension: GIF recording isn't implemented, and every call returns an error. (In Claude in Chrome, this records browser actions and exports them as an animated GIF.)",
+  "Record what you do in the browser and export it as an animated GIF, with overlays: orange circles where you clicked, red arrows for drags, a label naming each action, a progress bar and a watermark. start_recording starts over; from then on each screenshot you take, and each action in a tab (a click, typing, keys, scrolling, a drag, a wait, navigating), adds a frame, up to 80. Take a screenshot right after starting, for the first frame, and right before stopping, for the last. stop_recording keeps the frames; export makes the GIF: with download: true it's saved to the Downloads folder on this computer, and the result says where; with coordinate (a drop target) or ref (a file input), it's put on the page, as upload_image does. clear discards the frames. A recording is this Claude session's, in whichever of its tabs it acts. Labels don't show what was typed.",
   {
     action: z.enum(["start_recording", "stop_recording", "export", "clear"]).describe("Action to perform: 'start_recording' (begin capturing), 'stop_recording' (stop capturing but keep frames), 'export' (generate and export GIF), 'clear' (discard frames)"),
-    tabId: z.number().describe("Tab ID to identify which tab group this operation applies to"),
-    download: z.boolean().optional().describe("Always set this to true for the 'export' action only. This causes the gif to be downloaded in the browser."),
+    tabId: z.number().describe("A tab you're using (in the MCP tab group, or shared with you). For export with coordinate or ref, the tab to put the GIF in."),
+    download: z.boolean().optional().describe("For 'export': true to save the GIF to the Downloads folder on this computer."),
     filename: z.string().optional().describe("Optional filename for exported GIF (default: 'recording-[timestamp].gif'). For 'export' action only."),
+    coordinate: z.array(z.number()).min(2).max(2).optional().describe("For 'export': [x, y] in screenshot pixels of a drop target on the page (one that takes files dropped on it), to put the GIF there instead of saving it."),
+    ref: z.string().optional().describe("For 'export': a file input's ref from read_page or find, to put the GIF in instead of saving it."),
     options: z.object({
       showClickIndicators: z.boolean().optional().describe("Show orange circles at click locations (default: true)"),
       showDragPaths: z.boolean().optional().describe("Show red arrows for drag actions (default: true)"),
@@ -1300,7 +1417,10 @@ server.tool(
       quality: z.number().optional().describe("GIF compression quality, 1-30 (lower = better quality, slower encoding). Default: 10"),
     }).optional().describe("Optional GIF enhancement options for 'export' action. Properties: showClickIndicators (bool), showDragPaths (bool), showActionLabels (bool), showProgressBar (bool), showWatermark (bool), quality (number 1-30). All default to true except quality (default: 10)."),
   },
-  async (args, extra) => callTool("gif_creator", args, extra)
+  async (args, extra) => {
+    const result = await callTool("gif_creator", args, extra);
+    return args.action === "export" && !result.isError ? saveGif(result) : result;
+  }
 );
 
 // 9. javascript_tool
@@ -1368,28 +1488,6 @@ server.tool(
     tabId: z.number().describe("Tab ID to get the window for. Must be a tab in the current group (a tab the user shared is in their window, which keeps its size: see tabs_request_handover). Use tabs_context_mcp first if you don't have a valid tab ID."),
   },
   async (args, extra) => callTool("resize_window", args, extra)
-);
-
-// 14. shortcuts_list
-server.tool(
-  "shortcuts_list",
-  "Not available in this extension: there are no shortcuts or workflows here, and every call returns an error.",
-  {
-    tabId: z.number().describe("Tab ID to list shortcuts from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID."),
-  },
-  async (args, extra) => callTool("shortcuts_list", args, extra)
-);
-
-// 15. shortcuts_execute
-server.tool(
-  "shortcuts_execute",
-  "Not available in this extension: there are no shortcuts or workflows here, and every call returns an error.",
-  {
-    tabId: z.number().describe("Tab ID to execute the shortcut on. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID."),
-    shortcutId: z.string().optional().describe("The ID of the shortcut to execute"),
-    command: z.string().optional().describe("The command name of the shortcut to execute (e.g., 'debug', 'summarize'). Do not include the leading slash."),
-  },
-  async (args, extra) => callTool("shortcuts_execute", args, extra)
 );
 
 // 16. switch_browser

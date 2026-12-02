@@ -17,8 +17,9 @@ The Claude in Chrome tools, plus some for tabs you share, page dialogs, debuggin
 | `tabs_release` | Give a shared tab back |
 | `navigate` | Navigate to URL, back, forward. With `wait: "networkidle"`, it also waits until the page has stopped making requests (up to 15 s more) |
 | `computer` | Mouse, keyboard, screenshots (13 actions). See [Screenshots](#screenshots) |
+| `browser_batch` | Several tool calls in one round trip (see [Several calls in one](#several-calls-in-one)) |
 | `read_page` | Accessibility tree with element refs, frames included. With `delta: true`, only what changed since the same read of that tab |
-| `get_page_text` | Extract article/main text, frames included |
+| `get_page_text` | Extract article/main text, frames included. With `scroll: true`, it scrolls through pages that only show what's on screen (see [Long pages](#long-pages)) |
 | `find` | Find elements by words from their text, label, role or type |
 | `form_input` | Set form values by ref |
 | `upload_image` | Put a screenshot into a file input, or drop it on the page at a point (see [Uploading files](#uploading-files)) |
@@ -28,14 +29,13 @@ The Claude in Chrome tools, plus some for tabs you share, page dialogs, debuggin
 | `read_console_messages` | Console output, uncaught errors and promise rejections, filtered (see [Console messages](#console-messages)) |
 | `read_network_requests` | Network activity |
 | `resize_window` | Resize browser window |
+| `gif_creator` | Record what Claude does and export it as an animated GIF (see [Recording a GIF](#recording-a-gif)) |
 | `debug` | What the extension did, step by step (see [Debug log](#debug-log)) |
 | `get_config`, `set_config` | Read and change the extension's settings (see [Settings](#settings-and-human-like-input)) |
 | `update_plan` | Notes Claude's plan (nothing is shown to you, and there's nothing to approve) |
-| `gif_creator` | Not available |
-| `shortcuts_list`, `shortcuts_execute` | Not available |
 | `switch_browser` | Not available: the extension uses whichever Firefox has it loaded |
 
-The tools that aren't available return an error saying so.
+The tool that isn't available returns an error saying so. Claude in Chrome's `shortcuts_list` and `shortcuts_execute` aren't here: they run shortcuts saved in its own side panel, with its own Claude, which this extension doesn't have.
 
 ## Screenshots
 
@@ -50,9 +50,30 @@ A screenshot's pixels are the page's CSS pixels, on a zoomed page too. A viewpor
 
 Clicks land at viewport coordinates, so an element given by ref (from `read_page` or `find`) is scrolled into view first. If something else covers it, such as a cookie banner, the click goes to whatever is on top, as a real click would, and the result says what that was. `find` marks results that are off-screen.
 
+- A click, or a key like Enter, that starts loading another page waits for it, up to 5 seconds, and says which page loaded.
 - A click that lands on nothing but the page itself (`<html>` or `<body>`) usually does nothing, so the result says so.
+- When a tooltip left from an earlier hover (`role="tooltip"`) is where Claude clicks, the mouse first leaves what it was over, so the page takes the tooltip down, and the click goes to what's under it.
 
 The input is synthetic: see [Synthetic input](how-it-works.md#synthetic-input) for what that means.
+
+## Several calls in one
+
+`browser_batch` runs a list of tool calls (`{name, input}`, the same input as calling the tool on its own) one after another, in one round trip, and stops at the first one that fails. Claude uses it when it can see a few steps ahead: navigate, click a field, type, press Enter, take a screenshot. The results come back in order, each labelled, with screenshots between them.
+
+Up to 25 calls. Prompts for you (`file_upload`, handover) still appear, and the batch stops when you say no, or when Claude has to ask you in the conversation: it can't confirm for you within a batch. A batch can't contain another batch.
+
+## Recording a GIF
+
+`gif_creator` records what Claude does: after `start_recording`, each screenshot Claude takes, and each action in a tab (a click, typing, keys, scrolling, a drag, a wait, navigating), adds a frame, up to 80. `export` draws them at most 800 pixels wide, with an orange circle where Claude clicked, a red arrow for a drag, a label naming the action, a progress bar and the extension's icon, and makes an animated GIF:
+
+- with `download: true`, saved to your Downloads folder (or, without one, `~/.config/open-claude-in-fayarkitsune/recordings/`);
+- or put on the page: dropped at a point, or into a file input, like `upload_image`.
+
+A recording is one Claude session's, in whichever of its tabs it acts. It stays in memory until it's cleared, or an hour after it was last used, and the frames of a tab you take back are dropped. Labels don't show what Claude typed, only how many characters. The GIF is made in the extension, with one palette for all the frames, and each frame only stores what changed.
+
+## Long pages
+
+Some pages only keep what's on screen: long documents in web apps, feeds, chat histories. `get_page_text` normally reads what the page has now; with `scroll: true`, it scrolls through the page from the top, a screen at a time (up to 60 screens, in the time a call has), gathering the text line by line as it appears, and then scrolls back to where you were. It scrolls whatever hides the most of the content: the page, or a long list inside it. A line that repeats (a "Reply" button under every comment) is shown once, and the result says whether it reached the end.
 
 ## Uploading files
 

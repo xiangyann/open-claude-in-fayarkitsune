@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Claude MCP in Fayar kitsune",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Claude in Firefox, open source. No domain blocklist.",
   "browser_specific_settings": {
     "gecko": {
@@ -31,7 +31,7 @@
     "<all_urls>"
   ],
   "background": {
-    "scripts": ["lib/version.js", "lib/keys.js", "lib/redact.js", "lib/js-source.js", "lib/page-hooks.js", "background.js"]
+    "scripts": ["lib/version.js", "lib/keys.js", "lib/redact.js", "lib/js-source.js", "lib/page-hooks.js", "lib/gif.js", "background.js"]
   },
   "action": {
     "default_title": "Claude MCP in Fayar kitsune",
