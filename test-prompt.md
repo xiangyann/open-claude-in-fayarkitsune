@@ -72,11 +72,11 @@ Execute these steps in order:
 41. Call `upload_image` on TAB_2 with the imageId from your first screenshot (step 6) and the ref from step 40. (Expected: "Put screenshot.jpg in the file input".)
 42. Call `file_upload` on TAB_2 with the ref from step 40 and `paths` set to the absolute path of any small file on this computer (for example this repository's `README.md`). The user is asked to confirm; either answer counts.
 
-## Tools not available in Firefox (call them — each should return an error saying so)
-43. Call `gif_creator` with action `"start_recording"` on TAB_1.
-44. Call `shortcuts_list` on TAB_1.
-45. Call `shortcuts_execute` on TAB_1 with command `"test"`.
-46. Call `switch_browser`.
+## Batches and GIF recording
+43. Call `gif_creator` with action `"start_recording"` on TAB_1, then `browser_batch` with these actions: `computer` screenshot on TAB_1, `computer` scroll down at `[400, 300]` on TAB_1, `computer` screenshot on TAB_1. (Expected: three labelled results, with images between them.)
+44. Call `gif_creator` with action `"stop_recording"` on TAB_1, then with action `"export"` and `download: true`. (Expected: the result says where the GIF was saved.)
+45. Call `get_page_text` on TAB_1 with `scroll: true`. (Expected: the text, and how many screens it scrolled through.)
+46. Call `switch_browser`. (Expected: an error saying it isn't available.)
 
 ## Plan
 47. Call `update_plan` with domains `["reddit.com", "news.ycombinator.com", "example.com"]` and approach `["Testing browser automation", "Validating all tools", "Checking parity with Claude in Chrome"]`.
@@ -89,7 +89,7 @@ Execute these steps in order:
 
 ## Validation
 
-Now produce a final report. List every one of the 28 tools below and whether you successfully called it during this test. Use this exact format:
+Now produce a final report. List every one of the 27 tools below and whether you successfully called it during this test. Use this exact format:
 
 ```
 INTEGRATION TEST RESULTS
@@ -113,15 +113,14 @@ INTEGRATION TEST RESULTS
 17. read_network_requests    : [PASS/FAIL] — step(s) used
 18. read_page                : [PASS/FAIL] — step(s) used
 19. resize_window            : [PASS/FAIL] — step(s) used
-20. shortcuts_list           : [PASS/FAIL] — step(s) used
-21. shortcuts_execute        : [PASS/FAIL] — step(s) used
-22. switch_browser           : [PASS/FAIL] — step(s) used
-23. update_plan              : [PASS/FAIL] — step(s) used
-24. upload_image             : [PASS/FAIL] — step(s) used
-25. file_upload              : [PASS/FAIL] — step(s) used
-26. debug                    : [PASS/FAIL] — step(s) used
-27. get_config               : [PASS/FAIL] — step(s) used
-28. set_config               : [PASS/FAIL] — step(s) used
+20. browser_batch            : [PASS/FAIL] — step(s) used
+21. switch_browser           : [PASS/FAIL] — step(s) used
+22. update_plan              : [PASS/FAIL] — step(s) used
+23. upload_image             : [PASS/FAIL] — step(s) used
+24. file_upload              : [PASS/FAIL] — step(s) used
+25. debug                    : [PASS/FAIL] — step(s) used
+26. get_config               : [PASS/FAIL] — step(s) used
+27. set_config               : [PASS/FAIL] — step(s) used
 
 Computer actions exercised:
 - screenshot: [PASS/FAIL]
@@ -138,7 +137,7 @@ Computer actions exercised:
 - left_click_drag: [PASS/FAIL]
 - zoom: [PASS/FAIL]
 
-OVERALL: [PASS if all 28 tools called / FAIL if any missed]
+OVERALL: [PASS if all 27 tools called / FAIL if any missed]
 ```
 
 Mark a tool as PASS only if you actually called it and received a response (for the tools not available in Firefox, the error saying so counts). Mark it as FAIL if you skipped it or encountered an error that prevented the call.
