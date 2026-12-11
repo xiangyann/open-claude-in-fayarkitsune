@@ -23,7 +23,7 @@ function gifHistogram() {
 // same ones (a thin vertical line would never be sampled).
 function gifSample(hist, rgba, step = 1, width = 0) {
   const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-  let s = Math.max(1, Math.round(step));
+  let s = Math.max(1, Math.round(Number(step)) || 1);
   while (width && s > 1 && gcd(s, width) !== 1) s++;
   const stride = 4 * s;
   for (let i = 0; i < rgba.length; i += stride) {
@@ -196,7 +196,7 @@ class GifWriter {
 
   frame(indices, delayMs) {
     const { width, height } = this;
-    const delay = Math.max(2, Math.round(delayMs / 10));
+    const delay = Math.min(65535, Math.max(2, Math.round(delayMs / 10)));
     if (!this.previous) {
       this.frames.push({ delay, left: 0, top: 0, w: width, h: height, data: gifLzw(indices), keep: false });
       this.previous = Uint8Array.from(indices);
@@ -217,7 +217,8 @@ class GifWriter {
     }
     if (x1 < 0) {
       // Nothing changed: the frame before stays up longer.
-      this.frames[this.frames.length - 1].delay += delay;
+      const last = this.frames[this.frames.length - 1];
+      last.delay = Math.min(65535, last.delay + delay); // the field's 16 bits
       return;
     }
     const w = x1 - x0 + 1, h = y1 - y0 + 1;

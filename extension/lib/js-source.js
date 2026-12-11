@@ -147,6 +147,7 @@ function scanCode(code) {
         closers.pop();
         headers.pop();
       }
+      let opened = false; // a ${ } expression starts: a value comes next
       for (i++; i < code.length; i++) {
         if (code[i] === "\\") {
           i++;
@@ -156,17 +157,19 @@ function scanCode(code) {
           closers.push("`");
           headers.push(false);
           i++;
+          opened = true;
           break;
         }
       }
-      lastSignificant = "`";
+      lastSignificant = opened ? "{" : "`";
       lastWord = "";
       afterHeader = afterAnyHeader = false;
       end = Math.min(i + 1, code.length);
       continue;
     }
     if (ch === "/") {
-      const valueEnds = /[\w$)\]]/.test(lastSignificant) && !regexCanFollowWord.test(lastWord) && !afterAnyHeader;
+      // (A string or a template ends a value too: '10' / 2 divides.)
+      const valueEnds = /[\w$)\]'"`]/.test(lastSignificant) && !regexCanFollowWord.test(lastWord) && !afterAnyHeader;
       if (!valueEnds) {
         let inClass = false;
         for (i++; i < code.length && code[i] !== "\n"; i++) {

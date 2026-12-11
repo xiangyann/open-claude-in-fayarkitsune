@@ -234,7 +234,7 @@ function debugEvent(kind, tabId, text) {
 const PRIVATE_ARGUMENTS = { computer: ["text"], form_input: ["value"], handle_dialog: ["promptText"], upload_files: ["files"], javascript_tool: ["text"] };
 function describeArguments(tool, args) {
   const shown = { ...args };
-  for (const name of PRIVATE_ARGUMENTS[tool] || []) {
+  for (const name of (Object.hasOwn(PRIVATE_ARGUMENTS, tool) && PRIVATE_ARGUMENTS[tool]) || []) {
     if (name in shown) shown[name] = "(left out)";
   }
   if (typeof shown.text === "string" && shown.text.length > 300) shown.text = `${shown.text.slice(0, 300)}…`;
@@ -269,6 +269,16 @@ function settingsFor(tabId) {
 
 function saveTabConfig() {
   chrome.storage.session.set({ [TAB_CONFIG_STORAGE_KEY]: [...configForTabs] }).catch(() => {});
+}
+
+// Stored settings as set_config would take them: one this version doesn't
+// know (kept by another), or a value it doesn't take, is left out.
+function validSettings(stored) {
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+  return Object.fromEntries(Object.entries(stored).filter(([key, value]) => {
+    const setting = Object.hasOwn(SETTINGS, key) && SETTINGS[key];
+    return setting && typeof value === setting.type && (!setting.values || setting.values.includes(value));
+  }));
 }
 
 // --- Claude's tabs ---
@@ -944,7 +954,9 @@ async function shownFrames(tabId) {
 
 // The frame a ref is from (see getOrAssignRef in content.js).
 function refFrame(ref) {
-  return Number(/^ref_f(\d+)_/.exec(ref || "")?.[1] ?? 0);
+  // ref_f<frame>_<random>_<n>; the page's own are ref_<random>_<n>, and their
+  // random part can start with f and digits too.
+  return Number(/^ref_f(\d+)_[a-z0-9]+_\d+$/.exec(ref || "")?.[1] ?? 0);
 }
 
 // A message for the page about acting on it. It isn't sent once the call
@@ -967,7 +979,8 @@ async function pointMessage(tabId, request, message, frameId = 0) {
   let target = frameId;
   let sent = message;
   let tooltipCleared = false;
-  for (let hops = 0; hops < MAX_FRAME_DEPTH; hops++) {
+  // (The page, then as many frames deep as shownFrames lists.)
+  for (let hops = 0; hops <= MAX_FRAME_DEPTH; hops++) {
     let resp;
     try {
       resp = await pageMessage(tabId, request, sent, target);
@@ -1161,7 +1174,10 @@ function describeDialogs(dialogs, dropped = 0) {
     }
     return `- ${type}${msg}: answered ${DIALOG_ANSWERS.has(d.answer) ? d.answer : "by the page's hooks"} automatically`;
   });
-  if (dropped) lines.push(`- … and ${dropped} more, not listed`);
+  // (Those past the list's length too: the page and its frames, before and
+  // after the action, each keep their own.)
+  const more = Math.max(0, Math.floor(Number(dropped)) || 0) + Math.max(0, dialogs.length - MAX_DIALOGS_LISTED);
+  if (more) lines.push(`- … and ${more} more, not listed`);
   return `The page opened dialogs:\n${lines.join("\n")}\nUse handle_dialog to choose how the next confirm or prompt is answered.`;
 }
 
@@ -1494,8 +1510,16 @@ function gifLabel(action, args) {
     // Not what was typed, nor single keys, which can spell it: a password.
     case "type": return `Type ${[...(args.text || "")].length} characters`;
     case "key": {
+      // Keys that name themselves (Enter, ctrl+a) are shown; any that types
+      // a character (a, shift+h, an emoji) is counted instead.
       const keys = (args.text || "").split(" ").filter(Boolean);
-      return keys.every((key) => key.length > 1) ? `Press ${keys.join(" ").slice(0, 30)}` : `Press ${keys.length} key${keys.length === 1 ? "" : "s"}`;
+      const named = keys.every((combo) => {
+        const parts = combo.split("+");
+        const main = parts.at(-1) || "+";
+        const shortcut = parts.slice(0, -1).some((part) => /^(ctrl|control|alt|option|meta|cmd|command|win|windows|super)$/i.test(part));
+        return shortcut || [...main].length > 1;
+      });
+      return named ? `Press ${keys.join(" ").slice(0, 30)}` : `Press ${keys.length} key${keys.length === 1 ? "" : "s"}`;
     }
     default: return "";
   }
@@ -1511,6 +1535,7 @@ async function addGifFrame(request, result) {
   if (!rec?.recording || result?.isError || !isControlledNow(step.tabId)) return;
   if (rec.frames.length >= GIF_MAX_FRAMES) {
     rec.dropped++;
+    rec.at = Date.now(); // still in use
     return;
   }
   let base64 = result?.content?.find((item) => item?.type === "image")?.data;
@@ -1519,7 +1544,14 @@ async function addGifFrame(request, result) {
     if (Date.now() > request.deadline - 3000) return;
     try {
       await sleep(GIF_SETTLE_MS);
-      ({ base64 } = await takeScreenshot(step.tabId, request, { keep: false }));
+      // No longer than the call has: the answer doesn't wait for it.
+      const left = Math.max(0, request.deadline - Date.now() - 1000);
+      const shot = await Promise.race([
+        takeScreenshot(step.tabId, request, { keep: false }).catch(() => null),
+        sleep(left).then(() => null),
+      ]);
+      if (!shot) return;
+      ({ base64 } = shot);
     } catch {
       return;
     }
@@ -1549,7 +1581,7 @@ function bytesToBase64(bytes) {
 // The file name a GIF is given: the one asked for, as a plain name, or one
 // with the time in it.
 function gifFilename(name) {
-  const plain = String(name || "").split(/[\\/]/).pop().replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/^\.+/, "").trim().slice(0, 100);
+  const plain = [...String(name || "").split(/[\\/]/).pop().replace(/[<>:"|?*\x00-\x1f]/g, "_").trim().replace(/^\.+/, "").trim()].slice(0, 100).join("");
   const file = plain || `recording-${new Date().toISOString().replace(/[:.]/g, "-")}`;
   return /\.gif$/i.test(file) ? file : `${file}.gif`;
 }
@@ -2173,7 +2205,7 @@ const toolHandlers = {
         if (!args.text)
           return errorResult("Error: text is required for key action");
         const frameId = await keyFrame(tabId);
-        const repeat = Math.min(args.repeat || 1, 100);
+        const repeat = Math.min(Math.floor(args.repeat) || 1, 100);
         const keys = args.text.split(" ").filter(Boolean);
         const total = repeat * keys.length;
         const settle = watchNavigation(tabId, request);
@@ -2441,7 +2473,7 @@ const toolHandlers = {
     // In the coordinates of the screenshot, wherever they were found. Each
     // document ranks its own; across them, those with the most of the query's
     // words that say which element it is come first (see findElements).
-    const answers = [{ frame: { x: 0, y: 0 }, resp }, ...inFrames].filter((a) => a.resp?.result?.found);
+    const answers = [{ frame: { x: 0, y: 0 }, resp }, ...inFrames].filter((a) => a.resp?.result?.found?.length);
     const tier = Math.max(0, ...answers.map((a) => a.resp.result.tier || 0));
     const all = answers
       .filter((a) => (a.resp.result.tier || 0) === tier)
@@ -2474,6 +2506,9 @@ const toolHandlers = {
 
     if (result?.error) return errorResult(`Error: ${result.error}`);
     if (!result) return errorResult("Error: the page gave no answer, so it's not known whether the value was set.");
+    if (result.adjusted) {
+      return textResult(`Set ${ref}, but the field holds "${result.value}", not "${value}" (out of its range, or changed by the field or the page).`);
+    }
     return textResult(`Set ${ref} to "${value}". Result: ${JSON.stringify(result)}`);
   },
 
@@ -2543,8 +2578,10 @@ const toolHandlers = {
 
     reqs = reqs.slice(-limit);
 
-    if (clear) {
-      networkRequests.set(tabId, []);
+    // Only those shown, as read_console_messages does: the rest weren't read.
+    if (clear && reqs.length) {
+      const shown = new Set(reqs);
+      networkRequests.set(tabId, (networkRequests.get(tabId) || []).filter((r) => !shown.has(r)));
     }
 
     if (reqs.length === 0) {
@@ -2708,7 +2745,7 @@ const toolHandlers = {
     if (args.tabId !== undefined && !(await chrome.tabs.get(args.tabId).catch(() => null))) {
       return errorResult(`Error: there's no tab ${args.tabId}. Use tabs_context_mcp to see the tabs.`);
     }
-    const setting = SETTINGS[args.key];
+    const setting = Object.hasOwn(SETTINGS, args.key) && SETTINGS[args.key];
     if (!setting) return errorResult(`Error: there's no setting "${args.key}". The settings: ${Object.keys(SETTINGS).join(", ")}.`);
     const { value } = args;
     if (value !== null && (typeof value !== setting.type || (setting.values && !setting.values.includes(value)))) {
@@ -2982,11 +3019,13 @@ function sessionOf(id) {
 // timeLeft: how long the server still waits for this call (from 2.1.0 on);
 // a resent call has less than a new one.
 async function handleToolRequest(id, tool, args, serverVersion, resent, timeLeft) {
-  const handler = toolHandlers[tool];
-  if (!handler) {
+  // (Its own handlers only: not "constructor" or "toString".)
+  const handler = Object.hasOwn(toolHandlers, tool) && toolHandlers[tool];
+  if (typeof handler !== "function") {
     sendError(id, `Unknown tool: ${tool}`);
     return;
   }
+  if (!args || typeof args !== "object") args = {};
   // What a tool knows about its call: the server that sent it, when it must
   // be done by, and whether the user cancelled it (see cancelRequest).
   const budget = typeof timeLeft === "number"
@@ -3025,10 +3064,12 @@ async function handleToolRequest(id, tool, args, serverVersion, resent, timeLeft
   runningRequests.set(id, request);
   toolCallsRunning++;
   const started = Date.now();
-  if (tool !== "debug") debugEvent("tool", args.tabId, `${tool} ${describeArguments(tool, args)}${resent ? " (sent again)" : ""}`);
   try {
     let outcome;
     try {
+      // (In here: whatever happens, the call is answered and stops counting
+      // as running.)
+      if (tool !== "debug") debugEvent("tool", args.tabId, `${tool} ${describeArguments(tool, args)}${resent ? " (sent again)" : ""}`);
       if (journaled) {
         journal.set(id, { tool, state: "started", at: Date.now() });
         await saveJournal();
@@ -3936,9 +3977,12 @@ async function restoreState() {
   } catch {}
   try {
     const { [CONFIG_STORAGE_KEY]: stored } = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
-    if (stored && typeof stored === "object") configForAll = stored;
+    configForAll = validSettings(stored);
     const { [TAB_CONFIG_STORAGE_KEY]: tabs = [] } = await chrome.storage.session.get(TAB_CONFIG_STORAGE_KEY);
-    for (const [id, own] of tabs) configForTabs.set(id, own);
+    for (const [id, own] of Array.isArray(tabs) ? tabs : []) {
+      const valid = validSettings(own);
+      if (typeof id === "number" && Object.keys(valid).length) configForTabs.set(id, valid);
+    }
   } catch {}
   try {
     const { [JOURNAL_STORAGE_KEY]: entries = [] } = await chrome.storage.local.get(JOURNAL_STORAGE_KEY);

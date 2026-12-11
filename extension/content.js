@@ -24,24 +24,25 @@
   let refCounter = 0;
   const frameId = chrome.runtime.getFrameId(window);
   const refPrefix = `ref_${frameId > 0 ? `f${frameId}_` : ""}${Math.random().toString(36).slice(2, 6)}_`;
-  const elementMap = {}; // refId -> WeakRef<Element>
+  // (A Map: a ref Claude gives can be any word, "constructor" too.)
+  const elementMap = new Map(); // refId -> WeakRef<Element>
   const reverseMap = new WeakMap(); // Element -> refId
 
   function getOrAssignRef(el) {
     const existing = reverseMap.get(el);
-    if (existing && elementMap[existing]?.deref() === el) return existing;
+    if (existing && elementMap.get(existing)?.deref() === el) return existing;
     const ref = `${refPrefix}${++refCounter}`;
-    elementMap[ref] = new WeakRef(el);
+    elementMap.set(ref, new WeakRef(el));
     reverseMap.set(el, ref);
     return ref;
   }
 
   function resolveRef(refId) {
-    const wr = elementMap[refId];
+    const wr = elementMap.get(refId);
     if (!wr) return null;
     const el = wr.deref();
     if (!el) {
-      delete elementMap[refId];
+      elementMap.delete(refId);
       return null;
     }
     return el;
@@ -118,7 +119,7 @@
   function nameFromPage(el) {
     // Priority: aria-label > aria-labelledby > placeholder > title > alt > label > text
     const ariaLabel = el.getAttribute("aria-label");
-    if (ariaLabel) return ariaLabel.trim();
+    if (ariaLabel?.trim()) return ariaLabel.trim();
 
     const labelledBy = el.getAttribute("aria-labelledby");
     if (labelledBy) {
@@ -518,31 +519,35 @@
       labelIndex = null;
     }
 
-    const best = matches.reduce((most, m) => Math.max(most, m.hasNeeded), 0);
-    const ranked = matches
-      .filter((m) => m.hasNeeded === best)
-      .sort((a, b) => b.score - a.score || b.interactive - a.interactive);
-
-    const found = [];
-    for (const { el, role, name, text, tag, interactive, score } of ranked) {
-      const hidden = !isVisible(el);
-      if (hidden && !isFileInput(el)) continue;
-      if (found.length === MAX_FOUND) return { found, more: true, tier: best };
-      const ref = getOrAssignRef(el);
-      const rect = el.getBoundingClientRect();
-      const center = [Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2)];
-      found.push({
-        ref,
-        role: role || tag,
-        name: name || text.substring(0, 80),
-        coordinates: center,
-        offscreen: !hidden && !inViewport(...center),
-        hidden,
-        score,
-        interactive,
-      });
+    // The best tier with something to show: one whose matches are all hidden
+    // (a display:none copy of a label, say) mustn't hide the visible ones.
+    const tiers = [...new Set(matches.map((m) => m.hasNeeded))].sort((a, b) => b - a);
+    for (const tier of tiers) {
+      const ranked = matches
+        .filter((m) => m.hasNeeded === tier)
+        .sort((a, b) => b.score - a.score || b.interactive - a.interactive);
+      const found = [];
+      for (const { el, role, name, text, tag, interactive, score } of ranked) {
+        const hidden = !isVisible(el);
+        if (hidden && !isFileInput(el)) continue;
+        if (found.length === MAX_FOUND) return { found, more: true, tier };
+        const ref = getOrAssignRef(el);
+        const rect = el.getBoundingClientRect();
+        const center = [Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2)];
+        found.push({
+          ref,
+          role: role || tag,
+          name: name || text.substring(0, 80),
+          coordinates: center,
+          offscreen: !hidden && !inViewport(...center),
+          hidden,
+          score,
+          interactive,
+        });
+      }
+      if (found.length) return { found, more: false, tier };
     }
-    return { found, more: false, tier: best };
+    return { found: [], more: false, tier: 0 };
   }
 
   // --- Form input ---
@@ -613,7 +618,8 @@
       if (opt.disabled) return { error: `Option "${wanted}" is disabled.` };
       opt.selected = true;
     } else if (type === "checkbox" || type === "radio") {
-      const shouldCheck = BOOLEAN_WORDS[wanted.trim().toLowerCase()];
+      const word = wanted.trim().toLowerCase();
+      const shouldCheck = Object.hasOwn(BOOLEAN_WORDS, word) ? BOOLEAN_WORDS[word] : undefined;
       if (shouldCheck === undefined) return { error: `Use true or false for a ${type}, not "${wanted}".` };
       if (type === "radio" && target.checked && !shouldCheck) {
         return { error: "A radio button can't be unchecked: choose another one of its group." };
@@ -645,7 +651,13 @@
     if (tag === "select") {
       return { success: true, value: Array.from(target.selectedOptions, (o) => o.value).join(", ") };
     }
-    return { success: true, value: target.isContentEditable ? target.textContent : target.value };
+    if (tag === "input" || tag === "textarea") {
+      // The field (a range's max, an email's spaces) or the page may have
+      // made it something else: said, not passed off as what was asked.
+      const asked = tag === "textarea" ? wanted.replace(/\r\n?/g, "\n") : wanted;
+      return { success: true, value: target.value, ...(target.value !== asked ? { adjusted: true } : {}) };
+    }
+    return { success: true, value: target.textContent };
   }
 
   // --- Where to click an element given by ref ---

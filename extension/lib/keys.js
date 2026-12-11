@@ -67,7 +67,7 @@ function keyForChar(ch) {
   if (/^[a-z]$/.test(ch)) return { key: ch, code: `Key${ch.toUpperCase()}`, keyCode: ch.toUpperCase().charCodeAt(0), shift: false };
   if (/^[A-Z]$/.test(ch)) return { key: ch, code: `Key${ch}`, keyCode: ch.charCodeAt(0), shift: true };
   if (/^[0-9]$/.test(ch)) return { key: ch, code: `Digit${ch}`, keyCode: ch.charCodeAt(0), shift: false };
-  const shiftedDigit = SHIFTED_DIGITS.indexOf(ch);
+  const shiftedDigit = ch.length === 1 ? SHIFTED_DIGITS.indexOf(ch) : -1;
   if (shiftedDigit !== -1) return { key: ch, code: `Digit${shiftedDigit}`, keyCode: 48 + shiftedDigit, shift: true };
   for (const [plain, shifted, code, keyCode] of SYMBOL_KEYS) {
     if (ch === plain) return { key: ch, code, keyCode, shift: false };

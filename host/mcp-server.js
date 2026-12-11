@@ -35,12 +35,20 @@ const SERVER_VERSION = JSON.parse(fs.readFileSync(new URL("./package.json", impo
 function getPort() {
   // Before 2.0.0 this was ~/.config/open-claude-in-firefox/config.json.
   const configPath = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "config.json");
+  let port;
   try {
-    const config = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-    return config.port || DEFAULT_PORT;
+    port = JSON.parse(fs.readFileSync(configPath, "utf-8")).port;
   } catch {
     return DEFAULT_PORT;
   }
+  if (port === undefined || port === null || port === 0) return DEFAULT_PORT;
+  if (typeof port === "string" && /^\s*\d+\s*$/.test(port)) port = Number(port); // "18800" worked before
+  if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+  // (Node would take a string for a pipe's name, and stop at a number out of
+  // range with a stack trace.) Not the default instead: a typo in a setup
+  // kept apart from the usual browser would reach that browser.
+  process.stderr.write(`${configPath}: "port" should be a whole number from 1 to 65535, not ${JSON.stringify(port)}.\n`);
+  process.exit(1);
 }
 
 const TCP_PORT = getPort();
@@ -77,6 +85,10 @@ const clientRequestMap = new Map();
 // Client mode: TCP connection to the primary
 let primarySocket = null;
 let clientBuffer = Buffer.alloc(0);
+// A primary answers client_hello at once; a program on the port that doesn't
+// within this long isn't one.
+const CLIENT_ACK_MS = 5000;
+let foreignPortNoted = false;
 
 // --- sendToExtension: works in both modes ---
 
@@ -238,6 +250,8 @@ setInterval(() => {
 // --- Primary mode: handle incoming TCP connections ---
 
 function handleResponse(msg) {
+  // Only an answer answers a call.
+  if (msg.type !== "tool_response" && msg.type !== "tool_error") return;
   // Check if this response is for a client request (prefixed ID)
   if (msg.id && clientRequestMap.has(msg.id)) {
     const { clientId, originalId } = clientRequestMap.get(msg.id);
@@ -573,12 +587,23 @@ function startClientMode() {
 
   function connect() {
     clientBuffer = Buffer.alloc(0); // a line cut off when the last connection ended
-    primarySocket = net.createConnection(TCP_PORT, "127.0.0.1", () => {
+    const socket = (primarySocket = net.createConnection(TCP_PORT, "127.0.0.1", () => {
       process.stderr.write(`Connected to primary MCP server on :${TCP_PORT}\n`);
-    });
+    }));
     // The handshake goes first: a tool request may be written while the
     // socket is still connecting, and writes go out in order.
-    primarySocket.write(JSON.stringify({ type: "client_hello" }) + "\n");
+    socket.write(JSON.stringify({ type: "client_hello" }) + "\n");
+    // Without an answer, whatever has the port isn't a primary: calls would
+    // wait their full minute for nothing.
+    let acked = false, unanswered = false;
+    const ackTimer = setTimeout(() => {
+      unanswered = true;
+      if (!foreignPortNoted) {
+        foreignPortNoted = true;
+        process.stderr.write(`Port ${TCP_PORT} is in use by a program that isn't this MCP server.\n`);
+      }
+      socket.destroy();
+    }, CLIENT_ACK_MS);
 
     primarySocket.on("data", (chunk) => {
       clientBuffer = Buffer.concat([clientBuffer, chunk]);
@@ -589,13 +614,17 @@ function startClientMode() {
         if (!line) continue;
         try {
           const msg = JSON.parse(line);
-          if (msg.type === "client_ack") continue;
+          if (msg.type === "client_ack") {
+            acked = true;
+            clearTimeout(ackTimer);
+            continue;
+          }
           if (msg.type === "error") {
             process.stderr.write(`Primary server error: ${msg.error}\n`);
             continue;
           }
           // Tool response routed back from primary
-          if (msg.id && pendingRequests.has(msg.id)) {
+          if ((msg.type === "tool_response" || msg.type === "tool_error") && msg.id && pendingRequests.has(msg.id)) {
             const { resolve, reject, timer } = pendingRequests.get(msg.id);
             clearTimeout(timer);
             pendingRequests.delete(msg.id);
@@ -614,11 +643,15 @@ function startClientMode() {
     });
 
     primarySocket.on("close", () => {
+      clearTimeout(ackTimer);
       primarySocket = null;
       // Primary died, reject pending requests
+      const why = unanswered && !acked
+        ? `Port ${TCP_PORT} is in use by a program that isn't this MCP server, so the call wasn't made (and the browser extension can't connect either). Close that program and try again.`
+        : `Primary MCP server disconnected. ${UNKNOWN_OUTCOME}`;
       for (const [, { reject, timer }] of pendingRequests) {
         clearTimeout(timer);
-        reject(new Error(`Primary MCP server disconnected. ${UNKNOWN_OUTCOME}`));
+        reject(new Error(why));
       }
       pendingRequests.clear();
       // Nobody else will open the port if the primary is gone for good, so
@@ -728,6 +761,8 @@ async function callTool(toolName, args, extra) {
     const result = await sendToExtension(toolName, args, extra?.signal);
     if (typeof result === "string") return textResult(result);
     if (result && result.content) return result;
+    // (A handler that returned nothing: JSON leaves the result out.)
+    if (result === undefined) return textResult("Done.");
     return textResult(JSON.stringify(result, null, 2));
   } catch (err) {
     return { ...textResult(`Error: ${err.message}`), isError: true };
@@ -1213,7 +1248,8 @@ server.server.oninitialized = () => {
 // Arguments some clients send as strings (arrays as JSON): made what the
 // schemas take, before they're checked.
 function coerceArgs(args) {
-  if (typeof args.tabId === "string") args.tabId = Number(args.tabId);
+  // (Not an empty string: that would be tab 0.)
+  if (typeof args.tabId === "string" && args.tabId.trim()) args.tabId = Number(args.tabId);
   for (const key of ["coordinate", "start_coordinate", "region"]) {
     if (typeof args[key] === "string") {
       try { args[key] = JSON.parse(args[key]); } catch {}
@@ -1226,6 +1262,8 @@ function coerceArgs(args) {
   const origSetRequestHandler = server.server.setRequestHandler.bind(server.server);
   server.server.setRequestHandler = function(schema, handler) {
     return origSetRequestHandler(schema, async (request, extra) => {
+      // MCP lets a call leave arguments out; the schemas want an object.
+      if (request?.method === "tools/call" && request.params && request.params.arguments == null) request.params.arguments = {};
       const args = request?.params?.arguments;
       if (args) coerceArgs(args);
       return handler(request, extra);
@@ -1337,7 +1375,7 @@ server.tool(
     modifiers: z.string().optional().describe('Modifier keys for click actions. Supports: "ctrl", "shift", "alt", "cmd" (or "meta"), "win" (or "windows"). Can be combined with "+" (e.g., "ctrl+shift", "cmd+alt"). Optional.'),
     ref: z.string().optional().describe('Element reference ID from read_page or find tools (e.g., "ref_1", "ref_2"). For `scroll_to` (or give `coordinate`). Can be used as alternative to `coordinate` for clicks, `hover` and `scroll`.'),
     region: z.array(z.number()).min(4).max(4).optional().describe("(x0, y0, x1, y1): The rectangular region to capture for `zoom`. Coordinates define a rectangle from top-left (x0, y0) to bottom-right (x1, y1) in screenshot pixels from the viewport origin. Required for `zoom` action. Useful for inspecting small UI elements like icons, buttons, or text."),
-    repeat: z.number().min(1).max(100).optional().describe("Number of times to repeat the key sequence. Only applicable for `key` action. Must be a positive integer between 1 and 100. Default is 1. Useful for navigation tasks like pressing arrow keys multiple times."),
+    repeat: z.number().int().min(1).max(100).optional().describe("Number of times to repeat the key sequence. Only applicable for `key` action. Must be a positive integer between 1 and 100. Default is 1. Useful for navigation tasks like pressing arrow keys multiple times."),
     scroll_direction: z.enum(["up", "down", "left", "right"]).optional().describe("The direction to scroll. Required for `scroll`."),
     scroll_amount: z.number().min(1).max(10).optional().describe("The number of scroll wheel ticks. Optional for `scroll`, defaults to 3."),
     start_coordinate: z.array(z.number()).min(2).max(2).optional().describe("(x, y): The starting coordinates for `left_click_drag`."),
