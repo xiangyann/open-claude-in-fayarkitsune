@@ -19,28 +19,33 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import net from "node:net";
 import http from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
-
+import { findFirefox, HEADLESS_DOWNLOADS, keptProfileInUse, openToSignIn, startHeadless } from "./headless.js";
 
 const DEFAULT_PORT = 18765;
 // One version for the server, from package.json (bundled in the .mcpb). The
 // extension is told it on connecting, to warn when the two differ.
 const SERVER_VERSION = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf-8")).version;
 
-function getPort() {
-  // Before 2.0.0 this was ~/.config/open-claude-in-firefox/config.json.
-  const configPath = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "config.json");
-  let port;
+// Before 2.0.0 this was ~/.config/open-claude-in-firefox/config.json.
+const configPath = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "config.json");
+
+function readConfig() {
   try {
-    port = JSON.parse(fs.readFileSync(configPath, "utf-8")).port;
+    return JSON.parse(fs.readFileSync(configPath, "utf-8")) || {};
   } catch {
-    return DEFAULT_PORT;
+    return {};
   }
+}
+
+function getPort() {
+  let { port } = readConfig();
   if (port === undefined || port === null || port === 0) return DEFAULT_PORT;
   if (typeof port === "string" && /^\s*\d+\s*$/.test(port)) port = Number(port); // "18800" worked before
   if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
@@ -61,6 +66,8 @@ let mode = "primary"; // or "client"
 // The browser extension's connection, whichever transport it came in on:
 // { send(msg), close(), isOpen() }
 let extensionConn = null;
+// This session's headless Firefox while one runs (see "Headless browsing").
+let headless = null;
 const pendingRequests = new Map(); // id -> { resolve, reject, timer, tool, args, resent }
 let requestIdCounter = 0;
 // Request ids are unique across servers and restarts: the extension
@@ -70,6 +77,23 @@ const REQUEST_ID_PREFIX = randomUUID().slice(0, 8);
 
 // How long a call may take; the extension is told what's left of it.
 const TOOL_TIMEOUT_MS = 60000;
+// Tools that wait, for the page or for the user, get the time they ask for
+// (timeout, in seconds) and a margin; playing a profile gets minutes. The
+// extension knows these tools too (LONG_TOOLS there).
+const WAIT_DEFAULT_S = { wait_for: 120, request_user_action: 300 };
+const WAIT_MAX_S = 600;
+const PROFILE_PLAY_MS = 5 * 60000;
+const LONGEST_CALL_MS = WAIT_MAX_S * 1000 + 15000;
+
+function callTimeoutFor(tool, args) {
+  if (Object.hasOwn(WAIT_DEFAULT_S, tool)) {
+    const asked = Number(args?.timeout);
+    const seconds = Number.isFinite(asked) && asked > 0 ? Math.min(asked, WAIT_MAX_S) : WAIT_DEFAULT_S[tool];
+    return Math.max(TOOL_TIMEOUT_MS, seconds * 1000 + 15000);
+  }
+  if (tool === "record_profile" && args?.action === "play") return PROFILE_PLAY_MS;
+  return TOOL_TIMEOUT_MS;
+}
 
 // When a call's outcome is unknown, Claude has to find out whether it
 // happened before repeating it.
@@ -94,7 +118,12 @@ let foreignPortNoted = false;
 
 // `signal` aborts when the user cancels the call in Claude: the extension is
 // told to stop (tool_cancel), and stops what it still can.
-function sendToExtension(tool, args, signal) {
+// Within headless_browser's "run", it goes to the headless Firefox instead.
+const inHeadless = new AsyncLocalStorage();
+
+function sendToExtension(tool, args, signal, timeoutMs = TOOL_TIMEOUT_MS) {
+  const browser = inHeadless.getStore();
+  if (browser) return browser.call(tool, args, signal, timeoutMs);
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error("Cancelled."));
@@ -109,13 +138,13 @@ function sendToExtension(tool, args, signal) {
     const id = `${REQUEST_ID_PREFIX}-${++requestIdCounter}`;
     const timer = setTimeout(() => {
       pendingRequests.delete(id);
-      reject(new Error(`Tool request timed out after 60s. ${UNKNOWN_OUTCOME}`));
-    }, TOOL_TIMEOUT_MS);
+      reject(new Error(`Tool request timed out after ${Math.round(timeoutMs / 1000)}s. ${UNKNOWN_OUTCOME}`));
+    }, timeoutMs);
     // conn: the browser connection it went out on; resends: see
     // detachExtension; expiresAt: when the timer above gives up.
     const entry = {
       resolve, reject, timer, tool, args, serverVersion: SERVER_VERSION, conn: null, resends: 0,
-      expiresAt: Date.now() + TOOL_TIMEOUT_MS,
+      expiresAt: Date.now() + timeoutMs,
     };
     pendingRequests.set(id, entry);
     signal?.addEventListener(
@@ -138,7 +167,7 @@ function sendToExtension(tool, args, signal) {
         return;
       }
       entry.conn = extensionConn;
-      extensionConn.send({ id, type: "tool_request", tool, args, serverVersion: SERVER_VERSION, timeLeft: TOOL_TIMEOUT_MS });
+      extensionConn.send({ id, type: "tool_request", tool, args, serverVersion: SERVER_VERSION, timeLeft: timeoutMs });
     } else {
       // Client mode: send to primary server
       if (!primarySocket || primarySocket.destroyed) {
@@ -147,7 +176,7 @@ function sendToExtension(tool, args, signal) {
         reject(new Error("Lost connection to primary MCP server."));
         return;
       }
-      const msg = JSON.stringify({ id, type: "tool_request", tool, args, serverVersion: SERVER_VERSION, timeLeft: TOOL_TIMEOUT_MS }) + "\n";
+      const msg = JSON.stringify({ id, type: "tool_request", tool, args, serverVersion: SERVER_VERSION, timeLeft: timeoutMs }) + "\n";
       primarySocket.write(msg);
     }
   });
@@ -168,7 +197,7 @@ const undeliveredCancels = new Map(); // id -> when it's not needed anymore
 
 function cancelInExtension(id) {
   if (extensionConnected()) extensionConn.send({ type: "tool_cancel", id });
-  else undeliveredCancels.set(id, Date.now() + TOOL_TIMEOUT_MS);
+  else undeliveredCancels.set(id, Date.now() + LONGEST_CALL_MS);
 }
 
 function deliverCancels() {
@@ -223,7 +252,9 @@ function finishShutdown() {
   }
   pendingRequests.clear();
   if (mode === "primary") tcpServer.close();
-  process.exit(0);
+  // (Firefox gets a few seconds to close by itself and save its profile.)
+  if (headless) headless.stop("this Claude session ended").finally(() => process.exit(0));
+  else process.exit(0);
 }
 
 process.on("SIGTERM", shutdown);
@@ -286,6 +317,14 @@ function processLine(line, conn) {
       // Which browser (Firefox profile) this is: requests are only resent to
       // the same one (see detachExtension).
       if (conn && typeof msg.browserId === "string") conn.browserId = msg.browserId;
+      return;
+    }
+    if (msg.type === "headless_changed") {
+      if (conn !== extensionConn) return;
+      headlessChanged(msg);
+      for (const socket of clientSockets.values()) {
+        if (!socket.destroyed) socket.write(JSON.stringify({ type: "headless_changed", on: msg.on, blockedSites: msg.blockedSites }) + "\n");
+      }
       return;
     }
     handleResponse(msg);
@@ -533,7 +572,7 @@ function setupClientConnection(socket, initialBuffer) {
           // requests from 1 again, also after another session took over.)
           const prefixedId = `c${REQUEST_ID_PREFIX}-${clientId}_${msg.id}`;
           const serverVersion = typeof msg.serverVersion === "string" ? msg.serverVersion : "";
-          const timeLeft = typeof msg.timeLeft === "number" ? msg.timeLeft : TOOL_TIMEOUT_MS;
+          const timeLeft = typeof msg.timeLeft === "number" ? Math.min(Math.max(0, msg.timeLeft), LONGEST_CALL_MS) : TOOL_TIMEOUT_MS;
           // tool/args are kept so the request can be resent after a reconnect
           const entry = {
             clientId, originalId: msg.id, tool: msg.tool, args: msg.args, serverVersion, conn: extensionConn, resends: 0,
@@ -621,6 +660,10 @@ function startClientMode() {
           }
           if (msg.type === "error") {
             process.stderr.write(`Primary server error: ${msg.error}\n`);
+            continue;
+          }
+          if (msg.type === "headless_changed") {
+            headlessChanged(msg);
             continue;
           }
           // Tool response routed back from primary
@@ -756,9 +799,34 @@ function mixedResult(parts) {
 
 // extra is the SDK's request context: its signal aborts when the user
 // cancels the call. A failure is marked as an error for Claude.
+// A call that may take minutes says it's still going every few seconds
+// (progress notifications), for an app that gives up on a quiet call. In a
+// batch, the batch reports it (see runBatch).
+const PROGRESS_EVERY_MS = 10000;
+
+function keepReporting(timeoutMs, extra) {
+  if (timeoutMs <= TOOL_TIMEOUT_MS) return () => {};
+  const started = Date.now();
+  const token = extra?._meta?.progressToken;
+  const report = extra?.reportProgress ?? (token === undefined ? null : (fraction, message) => {
+    extra.sendNotification({
+      method: "notifications/progress",
+      params: { progressToken: token, progress: Math.round(fraction * 1000) / 10, total: 100, message },
+    }).catch(() => {});
+  });
+  if (!report) return () => {};
+  const timer = setInterval(() => {
+    const elapsed = Date.now() - started;
+    report(Math.min(0.99, elapsed / timeoutMs), `Still waiting (${Math.round(elapsed / 1000)} s)`);
+  }, PROGRESS_EVERY_MS);
+  return () => clearInterval(timer);
+}
+
 async function callTool(toolName, args, extra) {
+  const timeoutMs = callTimeoutFor(toolName, args);
+  const stopReporting = keepReporting(timeoutMs, extra);
   try {
-    const result = await sendToExtension(toolName, args, extra?.signal);
+    const result = await sendToExtension(toolName, args, extra?.signal, timeoutMs);
     if (typeof result === "string") return textResult(result);
     if (result && result.content) return result;
     // (A handler that returned nothing: JSON leaves the result out.)
@@ -766,6 +834,8 @@ async function callTool(toolName, args, extra) {
     return textResult(JSON.stringify(result, null, 2));
   } catch (err) {
     return { ...textResult(`Error: ${err.message}`), isError: true };
+  } finally {
+    stopReporting();
   }
 }
 
@@ -1015,7 +1085,10 @@ async function askToUpload({ paths, ref, tabId, confirmed }, extra, seen) {
     tabOrigin = tab && new URL(tab.url).origin;
   } catch {}
   if (frameOrigin && frameOrigin !== tabOrigin) page = `a frame from ${frameOrigin} on ${page}`;
-  const asked = JSON.stringify([tabId, ref, files]);
+  // (Its tab IDs are its own.)
+  const isHeadless = Boolean(inHeadless.getStore());
+  if (isHeadless) page = `${page}, in the headless Firefox`;
+  const asked = JSON.stringify([isHeadless, tabId, ref, files]);
   const earlier = uploadsAskedInConversation.get(asked);
   const askedInConversation = Date.now() - (earlier?.at ?? -Infinity) < HANDOVER_CONVERSATION_WINDOW_MS;
   if (signal?.aborted) return failed("Cancelled; nothing was uploaded.");
@@ -1049,7 +1122,7 @@ async function askToUpload({ paths, ref, tabId, confirmed }, extra, seen) {
   if (!canShowForm()) {
     uploadsAskedInConversation.set(asked, { at: Date.now(), stats });
     return stopsBatch(textResult(
-      `This app can't show a confirmation prompt. Ask the user in the conversation whether to upload ${files.join(", ")} to ${page}. If they agree, call file_upload again with the same arguments and confirmed: true.`
+      `This app can't show a confirmation prompt. Ask the user in the conversation whether to upload ${files.join(", ")} to ${page}. If they agree, call file_upload again with the same arguments and confirmed: true${isHeadless ? ", as the only call of headless_browser's run" : ""}.`
     ));
   }
   let answer;
@@ -1108,24 +1181,27 @@ async function closeTabs({ tabId, tabIds }, extra) {
 // keeps an app that waits by progress from giving up on a long batch.
 const BATCH_MAX = 25;
 
-async function runBatch({ actions }, extra) {
+// inHeadlessFirefox: for headless_browser's "run".
+async function runBatch({ actions }, extra, { inHeadlessFirefox = false } = {}) {
   const content = [];
   const stop = (text) => ({ content: [...content, { type: "text", text }], isError: true });
   if (actions.length > BATCH_MAX) return stop(`Error: at most ${BATCH_MAX} calls in a batch; this one has ${actions.length}.`);
   for (let i = 0; i < actions.length; i++) {
     const { name, input } = actions[i];
-    const label = `[${i + 1}/${actions.length}] ${name}${name === "computer" && input?.action ? ` ${input.action}` : ""}`;
+    const label = `[${inHeadlessFirefox ? "headless " : ""}${i + 1}/${actions.length}] ${name}${name === "computer" && input?.action ? ` ${input.action}` : ""}`;
     const left = actions.length - i - 1;
     const unrun = left ? ` The other ${left} weren't run.` : "";
     if (extra?.signal?.aborted) return stop(`${label}: not run, the batch was cancelled.${unrun}`);
+    if (name === "headless_browser") return stop(`${label}: not run: call headless_browser on its own.${unrun}`);
+    if (inHeadlessFirefox && Object.hasOwn(NOT_IN_HEADLESS, name)) return stop(`${label}: not run: ${NOT_IN_HEADLESS[name]}${unrun}`);
     const tool = name === "browser_batch" ? null : toolRegistry.get(name);
     if (!tool) {
       return stop(`${label}: ${name === "browser_batch" ? "a batch can't contain another batch" : "there's no tool by that name"}.${unrun}`);
     }
     // A yes the user gave in the conversation comes between calls, never
     // within one batch.
-    if (input?.confirmed === true && (name === "file_upload" || name === "tabs_request_handover")) {
-      return stop(`${label}: not run: confirmed: true is for after the user agreed in the conversation, so call ${name} on its own, not in a batch.${unrun}`);
+    if (input?.confirmed === true && (name === "file_upload" || name === "tabs_request_handover") && !(inHeadlessFirefox && actions.length === 1)) {
+      return stop(`${label}: not run: confirmed: true is for after the user agreed in the conversation, so call ${name} ${inHeadlessFirefox ? "as the only call of a run" : "on its own, not in a batch"}.${unrun}`);
     }
     const args = { ...(input || {}) };
     coerceArgs(args);
@@ -1134,9 +1210,14 @@ async function runBatch({ actions }, extra) {
       const why = parsed.error.issues.map((issue) => `${issue.path.join(".") || "input"}: ${issue.message}`).join("; ");
       return stop(`${label}: invalid arguments (${why}).${unrun}`);
     }
+    const token = extra?._meta?.progressToken;
+    // (A call that waits reports between this call's place and the next's.)
+    const reportProgress = token === undefined ? undefined : (fraction, message) => {
+      extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: i + fraction, total: actions.length, message } }).catch(() => {});
+    };
     let result;
     try {
-      result = await tool.handler(parsed.data, extra);
+      result = await tool.handler(parsed.data, { ...extra, reportProgress });
     } catch (err) {
       result = { ...textResult(`Error: ${err.message}`), isError: true };
     }
@@ -1145,12 +1226,269 @@ async function runBatch({ actions }, extra) {
     content.push({ type: "text", text: first ? `${label}\n${first.text}` : label }, ...(first ? items.slice(1) : items));
     if (result?.isError) return stop(`Stopped: call ${i + 1} failed.${unrun}`);
     if (batchStops.has(result)) return stop(`Stopped: call ${i + 1} needs the user's answer, or the user said no.${unrun}`);
-    const token = extra?._meta?.progressToken;
     if (token !== undefined) {
       extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: i + 1, total: actions.length } }).catch(() => {});
     }
   }
   return { content };
+}
+
+// --- Headless browsing ---
+// A second Firefox without a window, for this Claude session alone (see
+// headless.js). The user switches the feature on in the extension's
+// settings, off by default. Starting one takes their yes, asked in this
+// session: for this time, for the session, for good, or left to the Claude
+// app's own permissions. The first time, they're also asked which profile
+// it should have.
+const HEADLESS_IDLE_MS = 30 * 60000; // then it's closed: nobody sees it running
+let headlessStarting = false; // (or the user is being asked)
+let headlessAllowed = false; // "This session"
+let headlessOffAt = 0; // when the user last switched the feature off
+let headlessEnded = ""; // why the last one closed, if Claude didn't close it
+let headlessIdleTimer = null;
+const headlessAskedInConversation = new Map(); // question -> when
+
+const HEADLESS_OFF =
+  "Headless browsing is switched off, as it is by default, and only the user can switch it on: in Firefox, the extension's toolbar button → Settings → Headless browsing. Tell them if it would help; otherwise do the work in the normal Firefox tabs.";
+
+// Tools that need the user, or their Firefox.
+const NOT_IN_HEADLESS = {
+  request_user_action: "the user can't see or use the headless Firefox. Do this step in their Firefox, with the normal tools.",
+  tabs_request_access: "the user has no tabs in the headless Firefox.",
+  tabs_request_handover: "the user has no tabs in the headless Firefox.",
+  tabs_release: "the user has no tabs in the headless Firefox.",
+  set_tab_focus: "the headless Firefox has no window to show. Open the page in the user's Firefox, with the normal tools.",
+  record_profile: "recorded profiles are in the user's Firefox. Play them there, with the normal tools.",
+};
+
+const HEADLESS_QUESTIONS = {
+  profile: {
+    title: "Profile",
+    message: "Setting up headless browsing: which profile should the headless Firefox have? It never uses your own Firefox's. You can change this later by asking Claude.",
+    choices: {
+      empty: "Empty each time (no logins, nothing remembered)",
+      kept: "Its own, kept (remembers sites you sign in to there)",
+    },
+  },
+  permission: {
+    title: "Allow it",
+    message: "Claude wants to start a headless Firefox: a second one without a window, which you won't see working. The sites you blocked are blocked there too.\n\nWith \"Let the Claude app's permissions decide\", this question isn't asked again: if the app is set to skip its own permission questions, nobody asks you.",
+    choices: {
+      once: "This time only",
+      session: "This session",
+      always: "Always allow",
+      auto: "Let the Claude app's permissions decide",
+      no: "Don't allow",
+    },
+  },
+};
+
+// Asks the user one of those questions in the session: { choice }, or
+// { result } for Claude when there's none. In the app's own prompt; only an
+// app without one has Claude ask, and a prompt that fails is a no.
+async function askHeadless(question, { action, reason, confirmed, ...given }, signal) {
+  const { title, message, choices } = HEADLESS_QUESTIONS[question];
+  const says = question === "permission" && reason ? `\n\nClaude says: ${reason}` : "";
+  if (!canShowForm()) {
+    const askedAt = headlessAskedInConversation.get(question) ?? -Infinity;
+    if (confirmed && given[question] && Date.now() - askedAt < HANDOVER_CONVERSATION_WINDOW_MS) {
+      headlessAskedInConversation.delete(question);
+      return { choice: given[question] };
+    }
+    headlessAskedInConversation.set(question, Date.now());
+    const options = Object.entries(choices).map(([value, label]) => `• ${label}${value === "no" ? "" : ` (${question}: "${value}")`}`).join("\n");
+    // (Claude Code's question dialog takes four choices; this has five.)
+    const split = question === "permission"
+      ? `\n\nIf you ask with a dialog that can't show all ${Object.keys(choices).length} choices at once, don't leave any out: ask two questions in it, first "Allow" or "${choices.no}", then, if allowed, for how long, with the other ${Object.keys(choices).length - 1}. "${choices.no}" in the first counts, whatever the second says.`
+      : "";
+    return { result: stopsBatch(textResult(
+      `This app can't show a prompt, so ask the user in the conversation, with every choice, and don't choose for them:\n\n${message}${says}\n${options}${split}\n\nThen call headless_browser again with action "${action}", ${question} set to what they chose, and confirmed: true.${question === "permission" ? " If they don't allow it, don't call it again." : ""}`
+    )) };
+  }
+  let answer;
+  try {
+    answer = await server.server.elicitInput(
+      {
+        message: message + says,
+        requestedSchema: {
+          type: "object",
+          properties: { [question]: { type: "string", title, enum: Object.values(choices) } },
+          required: [question],
+        },
+      },
+      { timeout: HANDOVER_ANSWER_TIMEOUT_MS, signal }
+    );
+  } catch (err) {
+    if (signal?.aborted) throw new Error("Cancelled.");
+    throw new Error(`the prompt didn't get an answer (${err.message}), which counts as a no.`);
+  }
+  if (signal?.aborted) throw new Error("Cancelled.");
+  const choice = answer.action === "accept" && Object.keys(choices).find((key) => choices[key] === answer.content?.[question]);
+  if (!choice || choice === "no") {
+    return { result: stopsBatch(textResult(question === "permission"
+      ? "The user didn't allow a headless Firefox. Do the work in the normal Firefox tabs, or ask them how to go on."
+      : "The user didn't choose a profile, so headless browsing isn't set up and nothing was started.")) };
+  }
+  return { choice };
+}
+
+// One of the extension's own answers for this feature.
+async function askExtension(tool, args, signal) {
+  const result = await sendToExtension(tool, args, signal);
+  if (result?.isError) throw new Error(result.content[0].text.replace(/^Error: /, ""));
+  return result.content[0];
+}
+
+async function headlessState(signal) {
+  try {
+    return await askExtension("headless_state", {}, signal);
+  } catch (err) {
+    if (/^Unknown tool/.test(err.message)) throw new Error("the extension in Firefox is older than this server and has no headless browsing. The user has to update it.");
+    throw err;
+  }
+}
+
+// The user changed the switch or the blocked sites.
+function headlessChanged({ on, blockedSites }) {
+  if (on !== true) {
+    headlessAllowed = false;
+    headlessOffAt = Date.now();
+    closeHeadless("the user switched headless browsing off");
+  } else {
+    headless?.blockSites(blockedSites);
+  }
+}
+
+async function closeHeadless(why = "") {
+  const closing = headless;
+  headless = null;
+  headlessEnded = why;
+  clearTimeout(headlessIdleTimer);
+  await closing?.stop(why).catch((err) => process.stderr.write(`Closing the headless Firefox: ${err.message}\n`));
+}
+
+function headlessUsed() {
+  clearTimeout(headlessIdleTimer);
+  headlessIdleTimer = setTimeout(() => closeHeadless(`it wasn't used for ${HEADLESS_IDLE_MS / 60000} minutes`), HEADLESS_IDLE_MS);
+  headlessIdleTimer.unref();
+}
+
+const profileText = (kept) => (kept ? "its own profile, which is kept" : "an empty profile, deleted when it closes");
+
+async function headlessBrowser(args, extra) {
+  const signal = extra?.signal;
+  try {
+    switch (args.action) {
+      case "run": return await runHeadless(args, extra);
+      case "close": {
+        if (!headless) return textResult("The headless Firefox isn't running.");
+        await closeHeadless();
+        return textResult("Closed the headless Firefox.");
+      }
+      case "status": {
+        const state = await headlessState(signal);
+        if (!state.on) return textResult(HEADLESS_OFF);
+        return textResult([
+          "Headless browsing is switched on.",
+          headless ? `It's running, with ${profileText(headless.kept)}.` : `It isn't running${headlessEnded ? `: ${headlessEnded}` : ""}.`,
+          state.profile ? `Set up to use ${profileText(state.profile === "kept")}.` : "Not set up yet: the user is asked which profile to use at the first start.",
+          state.permission === "always" ? "The user always allows starting it."
+            : state.permission === "auto" ? "The user leaves starting it to this app's permissions."
+              : headlessAllowed ? "The user allows starting it in this session." : "Starting it asks the user.",
+        ].join("\n"));
+      }
+      case "setup":
+      case "sign_in":
+      case "start": {
+        if (headlessStarting) throw new Error("another call is already starting it, or waiting for the user's answer.");
+        headlessStarting = true;
+        try {
+          return await prepareHeadless(args, signal);
+        } finally {
+          headlessStarting = false;
+        }
+      }
+    }
+  } catch (err) {
+    return { ...textResult(`Error: ${err.message}`), isError: true };
+  }
+}
+
+async function prepareHeadless(args, signal) {
+  const { action } = args;
+  if (action === "start" && headless) {
+    return textResult(`The headless Firefox is already running, with ${profileText(headless.kept)}. Use action "run".`);
+  }
+  const began = Date.now();
+  const state = await headlessState(signal);
+  if (!state.on) return { ...textResult(`Error: ${HEADLESS_OFF}`), isError: true };
+
+  let { profile } = state;
+  if (!profile || action === "setup") {
+    const { choice, result } = await askHeadless("profile", args, signal);
+    if (result) return result;
+    profile = choice;
+    await askExtension("headless_remember", { profile }, signal);
+  }
+  if (action === "setup") {
+    return textResult(`The headless Firefox will use ${profileText(profile === "kept")}${headless ? ", from its next start on" : ""}.${profile === "kept" ? " To sign in to sites there, the user can ask you for action \"sign_in\"." : ""}`);
+  }
+  const firefox = findFirefox(readConfig().firefox);
+  if (action === "sign_in") {
+    if (profile !== "kept") throw new Error("the headless Firefox has an empty profile each time, so signing in wouldn't last. If the user wants that, use action \"setup\" first.");
+    if (headless?.kept) throw new Error("the headless Firefox is running with that profile. Close it first.");
+    await openToSignIn(firefox);
+    return textResult("Opened a Firefox window with the headless Firefox's profile. Ask the user to sign in there to the sites they want, then close that window: until then, the headless Firefox can't start. You have no access to that window.");
+  }
+
+  if (profile === "kept" && keptProfileInUse() === "sign-in") {
+    throw new Error("the Firefox window for signing in is still open, and only one Firefox can use that profile at a time. Ask the user to close it when they're done.");
+  }
+  if (!state.permission && !headlessAllowed) {
+    const { choice, result } = await askHeadless("permission", args, signal);
+    if (result) return result;
+    if (choice === "session") headlessAllowed = true;
+    if (choice === "always" || choice === "auto") await askExtension("headless_remember", { permission: choice }, signal);
+  }
+  const { files } = await askExtension("headless_files", {}, signal);
+  const browser = await startHeadless({
+    firefox, kept: profile === "kept", files, userScripts: state.userScripts,
+    settings: { blockedSites: state.blockedSites, config: state.config },
+    version: SERVER_VERSION, unknownOutcome: UNKNOWN_OUTCOME, signal,
+    onGone: (why) => {
+      if (headless?.ended) closeHeadless(why);
+    },
+  });
+  // What changed while it started: switched off, the session ending, a site
+  // blocked.
+  if (headlessOffAt >= began || shuttingDown) {
+    await browser.stop();
+    throw new Error(shuttingDown ? "this Claude session is closing." : HEADLESS_OFF);
+  }
+  if (browser.ended) throw new Error("the headless Firefox quit right after it started.");
+  headless = browser;
+  headlessEnded = "";
+  headlessUsed();
+  const now = await headlessState(signal).catch(() => null);
+  if (now) browser.blockSites(now.blockedSites);
+  const tabs = await inHeadless.run(browser, () => callTool("tabs_context_mcp", { createIfEmpty: true }, { signal }));
+  return textResult(
+    `The headless Firefox is running, with ${profileText(browser.kept)}. Work in it with action "run"; every other tool still works in the user's Firefox. Tab IDs there are its own: the same number is another tab in the user's Firefox. Downloads go to ${HEADLESS_DOWNLOADS}. Close it with action "close" when you're done.\n\n${tabs.content?.[0]?.text ?? ""}`
+  );
+}
+
+async function runHeadless({ actions }, extra) {
+  if (!actions?.length) throw new Error("run needs actions, the calls to make.");
+  if (!headless) {
+    throw new Error(`the headless Firefox isn't running${headlessEnded ? `: ${headlessEnded}` : ""}. Start it with action "start"; its tabs from before are gone.`);
+  }
+  const browser = headless;
+  clearTimeout(headlessIdleTimer);
+  try {
+    return await inHeadless.run(browser, () => runBatch({ actions }, extra, { inHeadlessFirefox: true }));
+  } finally {
+    if (headless === browser) headlessUsed();
+  }
 }
 
 // gif_creator's export with download: the GIF the extension made is written
@@ -1288,7 +1626,7 @@ server.tool(
 
 server.tool(
   "tabs_close_mcp",
-  "Close tabs in the MCP tab group, or tabs the user shared with you: they're removed from the browser. (Navigating a tab to about:blank doesn't close it.) To stop using a shared tab but leave it open, use tabs_release instead.",
+  "Close tabs in the MCP tab group, or tabs the user shared with you: they're removed from the browser. (Navigating a tab to about:blank doesn't close it.) To give a tab the user shared or handed over back to them, open, use tabs_release instead.",
   {
     tabId: z.number().optional().describe("ID of the tab to close. Must be a tab in the MCP tab group, or one the user shared."),
     tabIds: z.array(z.number()).optional().describe("Several tabs to close in one call, instead of tabId."),
@@ -1318,7 +1656,7 @@ server.tool(
 
 server.tool(
   "tabs_request_handover",
-  "Ask the user to hand tabs they shared with you over to Claude: they move out of the user's window into the MCP tab group, in Claude's own window. Use it when you need a shared tab to yourself, e.g. to resize its window, or to work in it for a while without the user using it at the same time. The user is asked to confirm in this app's own prompt; if the app can't show one, the result tells you to ask them in the conversation and call again with confirmed: true.",
+  "Ask the user to hand tabs they shared with you over to Claude: they move out of the user's window into the MCP tab group, in Claude's own window. Use it when you need a shared tab to yourself, e.g. to resize its window, or to work in it for a while without the user using it at the same time. Give it back with tabs_release when you're done. The user is asked to confirm in this app's own prompt; if the app can't show one, the result tells you to ask them in the conversation and call again with confirmed: true.",
   {
     tabIds: z.array(z.number()).min(1).describe("IDs of tabs the user shared with you."),
     reason: z.string().optional().describe("One short sentence, shown to the user, on why you need them in Claude's window."),
@@ -1329,9 +1667,9 @@ server.tool(
 
 server.tool(
   "tabs_release",
-  "Stop using a tab the user shared with you. It stays open; it's theirs again.",
+  "Give a tab back to the user: one they shared with you, or one they handed over (it leaves the MCP tab group and goes back where it was in their window). It stays open, and you can't use it anymore. Not for tabs you opened: close those with tabs_close_mcp.",
   {
-    tabId: z.number().describe("ID of a tab the user shared with you."),
+    tabId: z.number().describe("ID of a tab the user shared with you or handed over."),
   },
   async (args, extra) => callTool("tabs_release", args, extra)
 );
@@ -1474,6 +1812,48 @@ server.tool(
   async (args, extra) => callTool("javascript_tool", args, extra)
 );
 
+// Waiting for the page.
+server.tool(
+  "wait_for",
+  "Wait for something to happen on a page: run a JavaScript check again and again until it returns something, then return that. Use it instead of calling javascript_tool in a loop, or computer wait, whenever you're waiting on the page: a reply in a chat, a job or an upload finishing, an element or a text appearing, the URL changing. The check runs as javascript_tool's code does (the last expression is the result, top-level await works), once per interval, from the extension, so it keeps going while the page reloads or navigates, and in a tab in the background. It returns as soon as the result is anything but undefined, null, false, 0, \"\", [] or {} (with until: \"changed\", as soon as it differs from the first check's), or says so when the timeout passes first: call it again to wait longer. Write the check to return what you want to read, and nothing while there's none yet, e.g. `[...document.querySelectorAll('.message')].slice(5).map(m => m.innerText)` to wait for messages after the first five. Keep it cheap and read-only, and make it not throw while there's nothing yet (`document.querySelector('#status')?.innerText`): a check that throws ends the wait. Also works in browser_batch: click, wait_for the outcome, screenshot.",
+  {
+    tabId: z.number().describe("Tab to watch. Must be in your tab group or shared with you."),
+    text: z.string().describe("The JavaScript check, run like javascript_tool's text on every check."),
+    until: z.enum(["non_empty", "changed"]).optional().describe('"non_empty" (default): return when the check returns something. "changed": return when it returns something else than the first time, with both values; for a plain reading like document.title or a status text.'),
+    timeout: z.number().optional().describe("Seconds to wait at most (default 120, max 600)."),
+    interval: z.number().optional().describe("Seconds between checks (default 1, from 0.25 to 60)."),
+  },
+  async (args, extra) => callTool("wait_for", args, extra)
+);
+
+// The user's turn.
+server.tool(
+  "request_user_action",
+  "Ask the user to do something themselves in a tab, and wait until they have. Use it for what you must not or can't do yourself: a CAPTCHA or another check that a human is there, typing a password or a one-time code, signing in, approving a payment or a purchase, anything they should decide by their own hand. The tab is shown to them, the element given by ref (from read_page or find) is outlined, and your message appears next to it with Done and Can't buttons; they act with their own mouse and keyboard. It returns when they press Done or Can't, click the outlined element (with end_on_click), the page loads something else (a sign-in form sent, say), or the timeout passes. You learn which, never what they typed. Take a screenshot afterwards to see where things stand. While it waits, the page's dialogs are left to the user.",
+  {
+    tabId: z.number().describe("Tab where the user should act. Must be in your tab group or shared with you."),
+    message: z.string().describe("What the user should do, in a sentence or two (shown on the page, at most 300 characters), e.g. \"Please solve this CAPTCHA, then press Done.\""),
+    ref: z.string().optional().describe("The element to outline (from read_page or find). Without it, only the message is shown."),
+    end_on_click: z.boolean().optional().describe("Also end when the user clicks the outlined element (for a button they should press themselves)."),
+    timeout: z.number().optional().describe("Seconds to wait at most (default 300, max 600)."),
+  },
+  async (args, extra) => callTool("request_user_action", args, extra)
+);
+
+// Flows recorded once and played back.
+server.tool(
+  "record_profile",
+  "Profiles are flows done once in this browser and played back later in one call. The user records their own with the extension's toolbar button (Record, then Stop and save); you can save one from what you just did. list: the saved profiles, with what each does, the page it starts at and the values it fills in. play: runs one by name in a tab, finding each element again by its role and name (waiting up to 6 s for it), so it works on the page as it is now; it stops at the first step it can't match and says how far it got, so you can do the rest by hand. A step where the user typed a password or a code stops it: profiles don't keep those (ask the user with request_user_action). values replaces values it fills in: {\"recorded value\": \"value to use\"}. save: keeps the clicks, typing, keys and form values you did in a tab in this conversation, from your last navigate there, as a profile under name and description (one of yours with that name is replaced). Play a profile when one's description matches what the user wants; save one after a flow the user is likely to want again, or when they ask.",
+  {
+    action: z.enum(["list", "play", "save"]).describe("list, play or save."),
+    name: z.string().optional().describe("The profile's name (play, save)."),
+    tabId: z.number().optional().describe("The tab to play it in, or whose actions to save (play, save)."),
+    description: z.string().optional().describe("What the profile does, in a sentence (save)."),
+    values: z.record(z.string(), z.string()).optional().describe("Values to fill in instead of the recorded ones, by the recorded value (play)."),
+  },
+  async (args, extra) => callTool("record_profile", args, extra)
+);
+
 // 10. read_console_messages
 server.tool(
   "read_console_messages",
@@ -1605,6 +1985,23 @@ server.tool(
     tabId: z.number().optional().describe("Only for this tab."),
   },
   async (args, extra) => callTool("set_config", args, extra)
+);
+
+server.tool(
+  "headless_browser",
+  "Use a headless Firefox: a second one without a window, separate from the user's (none of their tabs or logins). It suits work the user doesn't need to watch, such as reading many pages; for anything they want to see, or do themselves, use the normal tools. It only works if the user switched it on in the extension's settings, and starting it asks the user. Start it only when it helps the task, and close it when you're done.\n\nActions: \"start\" starts it (asking the user first, and on first use which profile it should have). \"run\" runs tool calls in it, like browser_batch: the only way to reach it, since every other tool works in the user's Firefox. \"close\" closes it. \"status\" says whether it's switched on and running. \"setup\" asks the user again which profile it should have, when they want to change it. \"sign_in\" opens its kept profile in an ordinary Firefox window for the user to sign in to sites; only when they want that.",
+  {
+    action: z.enum(["start", "run", "close", "status", "setup", "sign_in"]).describe("What to do."),
+    actions: z.array(z.object({
+      name: z.string().describe("The tool's name, e.g. navigate or computer."),
+      input: z.record(z.string(), z.any()).optional().describe("Its arguments, as when calling it on its own. Tab IDs are the headless Firefox's own."),
+    })).optional().describe(`For run: the calls, one after another (1 to ${BATCH_MAX}), until one fails.`),
+    reason: z.string().optional().describe("For start: one short sentence, shown to the user, on what you need it for."),
+    permission: z.enum(["once", "session", "always", "auto"]).optional().describe("Only when this tool told you to ask in the conversation: what the user chose there."),
+    profile: z.enum(["empty", "kept"]).optional().describe("Only when this tool told you to ask in the conversation: what the user chose there."),
+    confirmed: z.boolean().optional().describe("Only when this tool told you to ask in the conversation: true once the user answered there."),
+  },
+  async (args, extra) => headlessBrowser(args, extra)
 );
 
 // --- Start MCP server ---

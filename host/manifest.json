@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "open-claude-in-fayarkitsune",
   "display_name": "Claude MCP in Fayar kitsune",
-  "version": "2.2.0-dev.2",
+  "version": "2.2.0-dev.3",
   "description": "Browser automation in Firefox through the Claude MCP in Fayar kitsune extension.",
   "long_description": "MCP server for the Claude MCP in Fayar kitsune Firefox extension. Install the extension in Firefox; it connects to this server over a WebSocket on 127.0.0.1:18765. Nothing else to set up: no native messaging host, no Node.js install, no registry keys.",
   "author": {
@@ -52,7 +52,7 @@
     },
     {
       "name": "tabs_release",
-      "description": "Stop using a tab the user shared"
+      "description": "Give back a tab the user shared or handed over"
     },
     {
       "name": "navigate",
@@ -91,6 +91,18 @@
       "description": "Run JavaScript in the page"
     },
     {
+      "name": "wait_for",
+      "description": "Wait until a page check returns something, across reloads"
+    },
+    {
+      "name": "request_user_action",
+      "description": "Ask the user to do something themselves in a tab, and wait"
+    },
+    {
+      "name": "record_profile",
+      "description": "List, play and save recorded flows (profiles)"
+    },
+    {
       "name": "read_console_messages",
       "description": "Read console output"
     },
@@ -121,6 +133,10 @@
     {
       "name": "file_upload",
       "description": "Upload files from this computer to a file input, once the user agrees"
+    },
+    {
+      "name": "headless_browser",
+      "description": "Work in a second Firefox without a window, if the user switched that on and agrees"
     },
     {
       "name": "debug",

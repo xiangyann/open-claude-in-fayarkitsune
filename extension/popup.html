@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Claude MCP in Fayar kitsune</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --text: #15141a;
+      --muted: #5b5b66;
+      --border: #e0e0e6;
+      --accent: #d97757;
+      --accent-text: #ffffff;
+      --button: #f0f0f4;
+      --button-hover: #e0e0e6;
+      --danger: #d70022;
+      --ok: #017a40;
+      color-scheme: light dark;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #2b2a33;
+        --text: #fbfbfe;
+        --muted: #bfbfc9;
+        --border: #52525e;
+        --button: #3a3944;
+        --button-hover: #52525e;
+        --danger: #ff848b;
+        --ok: #54ffbd;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; width: 340px; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    header { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    header img { width: 22px; height: 22px; }
+    header .title { font-weight: 700; flex: 1; }
+    .status { font-size: 12px; color: var(--muted); }
+    .status.bad { color: var(--danger); }
+    section { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    h2 { margin: 0 0 6px; font-size: 13px; }
+    p { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+    button {
+      font: 600 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text);
+      background: var(--button); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; cursor: pointer;
+    }
+    button:hover { background: var(--button-hover); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+    button.danger { color: var(--danger); }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    input[type="text"] { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; }
+    .rec-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); margin-right: 6px; animation: blink 1.2s infinite; }
+    @keyframes blink { 50% { opacity: 0.3; } }
+    ul { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
+    li { padding: 8px 0; border-top: 1px solid var(--border); }
+    li:first-child { border-top: 0; }
+    .name { font-weight: 600; overflow-wrap: anywhere; }
+    .meta { font-size: 11px; color: var(--muted); margin: 2px 0 6px; overflow-wrap: anywhere; }
+    .message { font-size: 12px; margin-top: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .message.error { color: var(--danger); }
+    footer { padding: 10px 14px; display: flex; gap: 6px; flex-wrap: wrap; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="">
+    <div class="title">Claude MCP in Fayar kitsune</div>
+  </header>
+  <section>
+    <div id="status" class="status">…</div>
+  </section>
+
+  <section id="share" hidden>
+    <p>This tab isn't shared with Claude, so you can't record or play profiles in it. Sharing lets Claude use it too, until you stop sharing it.</p>
+    <button id="share-tab" class="primary">Share this tab</button>
+    <div id="share-message" class="message error" hidden></div>
+  </section>
+
+  <section id="shared" hidden>
+    <p>This tab is shared with Claude.</p>
+    <button id="unshare-tab">Stop sharing this tab</button>
+  </section>
+
+  <section id="record">
+    <h2>Record a profile</h2>
+    <div id="record-idle">
+      <p>Do a task in this tab once while it records, then you or Claude can play it back in one go. Passwords and codes you type aren't kept.</p>
+      <button id="start" class="primary">Record this tab</button>
+    </div>
+    <div id="record-on" hidden>
+      <p><span class="rec-dot"></span><span id="record-info"></span></p>
+      <input id="name" type="text" maxlength="80" placeholder="Name, e.g. Download monthly report">
+      <input id="description" type="text" maxlength="300" placeholder="What it does (helps Claude pick it)">
+      <div class="row">
+        <button id="save" class="primary">Stop and save</button>
+        <button id="discard" class="danger">Discard</button>
+      </div>
+    </div>
+    <div id="record-message" class="message" hidden></div>
+  </section>
+
+  <section id="profiles">
+    <h2>Profiles</h2>
+    <div id="playing" hidden>
+      <p id="playing-info"></p>
+      <button id="stop-playing" class="danger">Stop</button>
+    </div>
+    <div id="last-play" class="message" hidden></div>
+    <p id="none">None yet.</p>
+    <ul id="list"></ul>
+  </section>
+
+  <footer>
+    <button id="import">Import…</button>
+    <button id="export-all">Export all</button>
+    <button id="settings">Settings…</button>
+    <button id="setup">Setup</button>
+    <input id="file" type="file" accept="application/json,.json" hidden>
+  </footer>
+  <script src="popup.js"></script>
+</body>
+</html>

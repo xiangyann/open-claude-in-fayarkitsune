@@ -140,21 +140,35 @@
     // Associated <label>
     if (el.id) {
       const label = labelIndex ? labelIndex.get(el.id) : document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (label) return label.textContent.trim();
+      if (label) return labelText(label);
     }
     if (el.closest("label")) {
-      const labelText = el.closest("label").textContent.trim();
-      if (labelText) return labelText;
+      const text = labelText(el.closest("label"));
+      if (text) return text;
     }
 
     // Direct text content (only for leaf-ish elements)
     const tag = el.tagName.toLowerCase();
     if (["a", "button", "h1", "h2", "h3", "h4", "h5", "h6", "li", "summary", "label", "th", "td", "span"].includes(tag)) {
-      const text = el.textContent?.trim();
+      const text = tag === "label" ? labelText(el) : el.textContent?.trim();
       if (text && text.length < 200) return text;
     }
 
     return "";
+  }
+
+  // A label's own text, without what's in a list or text box inside it
+  // ("Size", not "Size S M L").
+  function labelText(label) {
+    let text = "";
+    const add = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3) text += child.data;
+        else if (child.nodeType === 1 && child.localName !== "select" && child.localName !== "textarea") add(child);
+      }
+    };
+    add(label);
+    return text.trim();
   }
 
   // --- Interactivity check ---
@@ -282,7 +296,7 @@
       }
     }
 
-    let root = document.body;
+    let root = document.body || document.documentElement;
     if (startRefId) {
       const el = resolveRef(startRefId);
       if (!el || !el.isConnected) return { error: `ref_id "${startRefId}" is no longer on the page. Use read_page or find again.` };
@@ -340,7 +354,7 @@
         break;
       }
     }
-    return source || document.body;
+    return source || document.body || document.documentElement; // (XML has no body)
   }
 
   function getPageText() {
@@ -665,14 +679,26 @@
   // The element at a viewport point, looking inside open shadow roots (the
   // document only reports the shadow host). null outside the viewport.
   function elementAtPoint(x, y) {
-    let hit = null;
-    for (let scope = document; scope; ) {
-      const found = scope.elementFromPoint(x, y);
-      if (!found || found === hit) break;
-      hit = found;
-      scope = found.shadowRoot;
+    // Claude's input goes through the extension's own buttons (Stop, Done):
+    // those are the user's.
+    const ours = [glowHost, ask?.host].filter((host) => host?.isConnected);
+    const saved = ours.map((host) => [host.style.getPropertyValue("visibility"), host.style.getPropertyPriority("visibility")]);
+    for (const host of ours) host.style.setProperty("visibility", "hidden", "important");
+    try {
+      let hit = null;
+      for (let scope = document; scope; ) {
+        const found = scope.elementFromPoint(x, y);
+        if (!found || found === hit) break;
+        hit = found;
+        scope = found.shadowRoot;
+      }
+      return hit;
+    } finally {
+      ours.forEach((host, i) => {
+        if (saved[i][0]) host.style.setProperty("visibility", saved[i][0], saved[i][1]);
+        else host.style.removeProperty("visibility");
+      });
     }
-    return hit;
   }
 
   function inViewport(x, y) {
@@ -923,9 +949,19 @@
       return true;
     }
     if (el.isContentEditable) {
+      caretInto(el);
       return document.execCommand("insertText", false, text);
     }
     return false;
+  }
+
+  // Firefox puts the caret in an editor only once its window is in front, so
+  // one the page focused by itself may have none: at its end, then.
+  function caretInto(el) {
+    const selection = window.getSelection();
+    if (!selection || (selection.rangeCount && selection.anchorNode && isWithin(selection.anchorNode, el))) return;
+    selection.selectAllChildren(el);
+    selection.collapseToEnd();
   }
 
   function isEditable(el) {
@@ -959,6 +995,7 @@
     if (el.localName === "textarea") {
       insertText(el, "\n");
     } else if (el.isContentEditable) {
+      caretInto(el);
       document.execCommand("insertParagraph");
     } else if (el.localName === "input" && !/^(?:button|image|reset|submit)$/.test(el.type)) {
       // A real field gets its change event before the form is submitted.
@@ -1037,6 +1074,7 @@
       return true;
     }
     if (el.isContentEditable) {
+      caretInto(el);
       document.execCommand(forward ? "forwardDelete" : "delete");
       return true;
     }
@@ -1529,11 +1567,20 @@
         .label {
           position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
           pointer-events: none; white-space: nowrap;
+          display: flex; align-items: center; gap: 9px;
           font: 600 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
           color: #fff; background: rgba(var(--glow), 0.92);
-          padding: 6px 11px; border-radius: 99px;
+          padding: 4px 4px 4px 11px; border-radius: 99px;
           box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
         }
+        .stop {
+          pointer-events: auto; cursor: pointer;
+          font: 700 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif;
+          color: rgb(var(--glow)); background: #fff;
+          border: 0; border-radius: 99px; padding: 4px 10px; margin: 0;
+        }
+        .stop:hover { background: #ffe9e1; }
+        .stop:disabled { cursor: default; opacity: 0.7; }
         .cursor {
           position: fixed; left: 0; top: 0; width: 22px; height: 22px; display: none; pointer-events: none;
           filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
@@ -1544,10 +1591,23 @@
       </style>
       <div class="frame"></div>
       <svg class="cursor" viewBox="0 0 22 22"><path d="M2 2 L2 18 L6.5 13.8 L9.6 20.6 L12.6 19.2 L9.6 12.6 L15.6 12.6 Z" fill="rgb(217, 119, 87)" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg>
-      <div class="label">Claude is using this tab</div>`;
+      <div class="label"><span class="text">Claude is using this tab</span><button class="stop" type="button" title="Stop what Claude is doing in this tab">Stop</button></div>`;
     glowCursor = root.querySelector(".cursor");
+    glowText = root.querySelector(".text");
+    glowStop = root.querySelector(".stop");
+    // Only the user's own click: a page can't press it (nor can Claude,
+    // whose clicks are synthetic and pass through it: see elementAtPoint).
+    glowStop.addEventListener("click", (event) => {
+      if (!event.isTrusted) return;
+      event.stopPropagation();
+      glowStop.disabled = true;
+      glowStop.textContent = "Stopping…";
+      chrome.runtime.sendMessage({ type: "userStop" }).catch(() => {});
+    });
     return host;
   }
+  let glowText = null;
+  let glowStop = null;
 
   // Shows where Claude's mouse is, for the user watching: a pointer with its
   // tip at the point, which fades with the glow and is hidden in screenshots
@@ -1566,8 +1626,13 @@
   // click) doesn't show it in the picture. Ends when the screenshot's done.
   let hiddenForCaptureUntil = 0;
 
-  function showGlow() {
+  function showGlow(label) {
     if (!glowHost) glowHost = buildGlow();
+    glowText.textContent = label || "Claude is using this tab";
+    if (!glowHost.isConnected) {
+      glowStop.disabled = false;
+      glowStop.textContent = "Stop";
+    }
     if (!glowHost.isConnected) document.documentElement.appendChild(glowHost);
     if (Date.now() >= hiddenForCaptureUntil) glowHost.style.setProperty("visibility", "visible", "important");
     clearTimeout(glowTimer);
@@ -1594,7 +1659,323 @@
     });
   }
 
+  // --- Anchors: an element described so it can be found again ---
+  // A profile (see profiles.js) keeps, for each element it acts on, what a
+  // person would call it (its role and name, or its text), which of the
+  // elements called that it was, and where it was in the page (a CSS path).
+  // Playing it finds the element by those, on the page as it is then.
+
+  const ANCHOR_CLIMB = 4; // levels up to the control around what was clicked
+  const ANCHOR_POOL_MAX = 4000; // elements of one tag compared at most
+
+  // The button around an icon, the link around its text.
+  function anchorElement(el) {
+    let node = el;
+    for (let i = 0; node && i <= ANCHOR_CLIMB; i++, node = parentOf(node)) {
+      if (node.nodeType === 1 && isInteractive(node)) return node;
+    }
+    return el;
+  }
+
+  function cssPath(el) {
+    const parts = [];
+    for (let node = el; node?.nodeType === 1 && node !== document.documentElement && parts.length < 10; node = node.parentElement) {
+      if (node.id && document.querySelectorAll(`#${CSS.escape(node.id)}`).length === 1) {
+        parts.unshift(`#${CSS.escape(node.id)}`);
+        break;
+      }
+      let part = CSS.escape(node.localName);
+      const parent = node.parentElement;
+      if (parent) {
+        const same = [...parent.children].filter((child) => child.localName === node.localName);
+        if (same.length > 1) part += `:nth-of-type(${same.indexOf(node) + 1})`;
+      }
+      parts.unshift(part);
+    }
+    return parts.join(" > ");
+  }
+
+  const anchorText = (el) => (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 120);
+  const anchorName = (el) => (getAccessibleName(el) || "").slice(0, 200);
+
+  // Whether el is what the anchor describes, by role, name (or text) and type.
+  function fitsAnchor(el, anchor) {
+    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    if ((getRole(el) || "") !== anchor.role) return false;
+    if (anchor.type && (el.getAttribute("type") || "").toLowerCase() !== anchor.type) return false;
+    if (anchor.name) return anchorName(el) === anchor.name;
+    return !anchor.text || anchorText(el) === anchor.text;
+  }
+
+  // The visible elements the anchor describes, in page order.
+  function sameAsAnchor(anchor) {
+    const pool = document.getElementsByTagName(anchor.tag);
+    const out = [];
+    for (let i = 0; i < pool.length && i < ANCHOR_POOL_MAX; i++) {
+      if (fitsAnchor(pool[i], anchor)) out.push(pool[i]);
+    }
+    return out;
+  }
+
+  function anchorOf(el) {
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return null;
+    const node = anchorElement(el);
+    const anchor = { role: getRole(node) || "", name: anchorName(node), tag: node.localName, css: cssPath(node) };
+    if (!anchor.name) {
+      const text = anchorText(node);
+      if (text) anchor.text = text;
+    }
+    const type = node.getAttribute("type");
+    if (type) anchor.type = type.toLowerCase();
+    const nth = sameAsAnchor(anchor).indexOf(node);
+    if (nth > 0) anchor.nth = nth;
+    return anchor;
+  }
+
+  function findByAnchor(anchor) {
+    if (!anchor?.tag) return null;
+    let byPlace = null;
+    try {
+      byPlace = anchor.css ? document.querySelector(anchor.css) : null;
+    } catch {
+      // (A path this page can't parse.)
+    }
+    if (fitsAnchor(byPlace, anchor)) return byPlace;
+    const same = sameAsAnchor(anchor);
+    if (same.length) return same[Math.min(anchor.nth || 0, same.length - 1)];
+    // Where it was, the same kind of element, its name changed (a count in
+    // a button, say). Not for one that was known by its name alone.
+    if (byPlace && isVisible(byPlace) && byPlace.localName === anchor.tag && (getRole(byPlace) || "") === anchor.role && !anchor.name) return byPlace;
+    return null;
+  }
+
+  async function waitForAnchor(anchor, waitMs) {
+    const until = Date.now() + Math.max(0, Math.min(Number(waitMs) || 0, 10000));
+    for (;;) {
+      const el = findByAnchor(anchor);
+      if (el) return { ref: getOrAssignRef(el) };
+      if (Date.now() >= until) {
+        const what = `${anchor.role || anchor.tag}${anchor.name ? ` "${anchor.name.slice(0, 60)}"` : anchor.text ? ` "${anchor.text.slice(0, 60)}"` : ""}`;
+        return { error: `no ${what} on the page` };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
+  // Fields whose values a profile doesn't keep: passwords, one-time codes,
+  // card numbers.
+  function isSensitiveField(el) {
+    if (!el?.matches?.("input, textarea")) return false;
+    if ((el.getAttribute("type") || "").toLowerCase() === "password") return true;
+    const autocomplete = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (/one-time-code|current-password|new-password|\bcc-|transaction-/.test(autocomplete)) return true;
+    const hints = `${el.name || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("placeholder") || ""}`.toLowerCase();
+    return /\bpass(word|code)?\b|passwd|\botp\b|one.?time|verification.?code|security.?code|\bcvv\b|\bcvc\b|card.?number|\bpin\b|\bssn\b/.test(hints);
+  }
+
+  // --- Recording the user's own actions (a profile: see profiles.js) ---
+  // Only what the user does (trusted events), in the page itself: clicks,
+  // what fields end up holding, Enter and Escape. A password's or a code's
+  // value isn't kept, only that the user typed one there.
+
+  let recordingOn = false;
+  const recordedValues = new WeakMap(); // field -> the value last recorded
+  const ENTER_CLICK_MS = 500;
+  let enterAt = 0; // when Enter was last pressed
+
+  const isOurs = (el) => el === glowHost || el === ask?.host || /^claude-mcp-/.test(el?.localName || "");
+  const eventTarget = (event) => event.composedPath?.()[0] || event.target;
+  const sendStep = (step) => chrome.runtime.sendMessage({ type: "recordStep", step }).catch(() => {});
+
+  function recordField(el) {
+    const target = anchorOf(el);
+    if (!target) return;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "file") return; // (files aren't kept)
+    if (type === "checkbox" || type === "radio") {
+      sendStep({ action: "fill", target, value: String(el.checked) });
+      return;
+    }
+    if (recordedValues.get(el) === el.value) return;
+    recordedValues.set(el, el.value);
+    if (isSensitiveField(el)) {
+      sendStep({ action: "fill", target, sensitive: true });
+      return;
+    }
+    sendStep({ action: "fill", target, value: el.value });
+  }
+
+  function onRecordedClick(event) {
+    if (!event.isTrusted || event.button !== 0 || event.detail > 1) return;
+    // Enter in a field or on a button makes Firefox click too (the form's
+    // Send button, say): the key is the step.
+    if (event.detail === 0 && Date.now() - enterAt < ENTER_CLICK_MS) return;
+    const el = eventTarget(event);
+    if (!(el instanceof Element) || isOurs(el)) return;
+    // Checkboxes, radio buttons and lists are kept by their value instead.
+    const field = el.closest?.("input, select");
+    if (field && (field.localName === "select" || ["checkbox", "radio"].includes((field.getAttribute("type") || "").toLowerCase()))) return;
+    const target = anchorOf(el);
+    if (target) sendStep({ action: "left_click", target });
+  }
+
+  function onRecordedDoubleClick(event) {
+    if (!event.isTrusted) return;
+    const el = eventTarget(event);
+    if (!(el instanceof Element) || isOurs(el)) return;
+    const target = anchorOf(el);
+    if (target) sendStep({ action: "double_click", target });
+  }
+
+  function onRecordedChange(event) {
+    if (!event.isTrusted) return;
+    const el = eventTarget(event);
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) recordField(el);
+  }
+
+  function onRecordedKey(event) {
+    if (!event.isTrusted || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key !== "Enter" && event.key !== "Escape") return;
+    const el = focusedElement();
+    if (event.key === "Enter" && el?.localName === "textarea") return; // a new line in the text
+    if (event.key === "Enter") enterAt = Date.now();
+    const inPage = el && el !== document.body && el !== document.documentElement && !isOurs(el);
+    // The value first: Enter often sends the form before "change" comes.
+    if (inPage && el.matches?.("input, textarea, select")) recordField(el);
+    sendStep({ action: "key", key: event.key, ...(inPage ? { target: anchorOf(el) } : {}) });
+  }
+
+  function setRecording(on) {
+    if (window !== window.top || on === recordingOn) return;
+    recordingOn = on;
+    const method = on ? "addEventListener" : "removeEventListener";
+    document[method]("click", onRecordedClick, true);
+    document[method]("dblclick", onRecordedDoubleClick, true);
+    document[method]("change", onRecordedChange, true);
+    document[method]("keydown", onRecordedKey, true);
+  }
+
+  // A page loaded while its tab is being recorded goes on recording.
+  if (window === window.top) {
+    chrome.runtime.sendMessage({ type: "recordingState" }).then((resp) => resp?.recording && setRecording(true), () => {});
+  }
+
+  // --- Asking the user to act (request_user_action) ---
+  // An outline around the element and a card with Claude's message and Done
+  // and Can't buttons. The user acts with their own mouse and keyboard; the
+  // card only reports how it ended.
+
+  let ask = null; // { id, host, raf, onClick }
+
+  function endAsk(id) {
+    if (!ask || (id && ask.id !== id)) return;
+    cancelAnimationFrame(ask.raf);
+    if (ask.onClick) document.removeEventListener("click", ask.onClick, true);
+    ask.host.remove();
+    ask = null;
+  }
+
+  function showAsk(msg) {
+    endAsk();
+    const el = msg.ref ? resolveRef(msg.ref) : null;
+    if (msg.ref && !el?.isConnected) return { error: `Element ${msg.ref} is no longer on the page. Use read_page or find again.` };
+    el?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    const host = document.createElement("claude-mcp-ask");
+    host.style.cssText =
+      "all: initial !important; position: fixed !important; inset: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; display: block !important;";
+    const root = host.attachShadow({ mode: "closed" });
+    root.innerHTML = `
+      <style>
+        :host { --glow: 217, 119, 87; }
+        .ring {
+          position: fixed; pointer-events: none; border-radius: 8px;
+          border: 3px solid rgb(var(--glow));
+          box-shadow: 0 0 0 5px rgba(var(--glow), 0.25), 0 0 0 100vmax rgba(0, 0, 0, 0.16);
+          animation: pulse 1.6s ease-in-out infinite;
+        }
+        @keyframes pulse { 50% { box-shadow: 0 0 0 9px rgba(var(--glow), 0.12), 0 0 0 100vmax rgba(0, 0, 0, 0.16); } }
+        @media (prefers-reduced-motion: reduce) { .ring { animation: none; } }
+        .card {
+          position: fixed; pointer-events: auto; box-sizing: border-box; width: min(340px, calc(100vw - 24px));
+          font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #15141a;
+          background: #fff; border-left: 4px solid rgb(var(--glow)); border-radius: 10px;
+          box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28); padding: 12px 14px;
+        }
+        .who { font-weight: 700; font-size: 12px; color: rgb(var(--glow)); margin-bottom: 4px; }
+        .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+        .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+        button { font: 600 13px/1 system-ui, -apple-system, "Segoe UI", sans-serif; border-radius: 6px; padding: 7px 14px; cursor: pointer; }
+        .done { background: rgb(var(--glow)); color: #fff; border: 0; }
+        .cant { background: #fff; color: #15141a; border: 1px solid #cfcfd8; }
+      </style>
+      <div class="ring" hidden></div>
+      <div class="card" role="dialog" aria-label="Claude needs you">
+        <div class="who">Claude needs you</div>
+        <div class="msg"></div>
+        <div class="row"><button class="cant" type="button">Can't</button><button class="done" type="button">Done</button></div>
+      </div>`;
+    root.querySelector(".msg").textContent = String(msg.message || "");
+    const ring = root.querySelector(".ring");
+    const card = root.querySelector(".card");
+    const answer = (outcome) => (event) => {
+      if (event && !event.isTrusted) return;
+      chrome.runtime.sendMessage({ type: "userAnswer", id: msg.id, outcome }).catch(() => {});
+      endAsk(msg.id);
+    };
+    root.querySelector(".done").addEventListener("click", answer("done"));
+    root.querySelector(".cant").addEventListener("click", answer("cant"));
+    let onClick = null;
+    if (el && msg.endOnClick) {
+      onClick = (event) => {
+        if (event.isTrusted && event.composedPath().includes(el)) answer("clicked")(event);
+      };
+      document.addEventListener("click", onClick, true);
+    }
+    document.documentElement.appendChild(host);
+    ask = { id: msg.id, host, raf: 0, onClick };
+    // Follows the element as the page scrolls or moves.
+    const place = () => {
+      if (ask?.host !== host) return;
+      const gap = 12;
+      const width = card.offsetWidth;
+      const height = card.offsetHeight;
+      let left = (window.innerWidth - width) / 2;
+      let top = window.innerHeight - height - 24;
+      if (el?.isConnected) {
+        const r = el.getBoundingClientRect();
+        ring.hidden = false;
+        Object.assign(ring.style, { left: `${r.left - 6}px`, top: `${r.top - 6}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
+        left = Math.min(Math.max(gap, r.left), window.innerWidth - width - gap);
+        if (r.bottom + gap + height < window.innerHeight) top = r.bottom + gap + 6;
+        else if (r.top - gap - height > 0) top = r.top - gap - height - 6;
+      } else {
+        ring.hidden = true;
+      }
+      card.style.left = `${Math.max(gap, left)}px`;
+      card.style.top = `${Math.max(gap, top)}px`;
+      ask.raf = requestAnimationFrame(place);
+    };
+    place();
+    return { shown: true };
+  }
+
   // --- Message handler ---
+  const READS_PAGE = new Set(["generateAccessibilityTree", "getPageText", "findElements"]);
+  const PARSE_WAIT_MS = 5000;
+
+  // Until the page's HTML is all in, or `within` ms (and PARSE_WAIT_MS).
+  function pageParsed(within) {
+    return new Promise((resolve) => {
+      const parsed = () => {
+        clearTimeout(timer);
+        document.removeEventListener("DOMContentLoaded", parsed);
+        resolve();
+      };
+      const timer = setTimeout(parsed, Math.max(0, Math.min(within, PARSE_WAIT_MS)));
+      document.addEventListener("DOMContentLoaded", parsed);
+    });
+  }
+
   chrome.runtime.onMessage.addListener(function listener(msg, sender, sendResponse) {
     // Arrived after the background stopped waiting (the page was busy): the
     // tool already reported it as not done, so it mustn't happen now. A
@@ -1611,13 +1992,26 @@
     if (msg.type === "glow") {
       if (msg.mode !== "hide") hiddenForCaptureUntil = 0;
       if (msg.mode === "remove") releasedAt = Date.now();
-      if (msg.mode === "show") showGlow();
+      if (msg.mode === "show") showGlow(typeof msg.label === "string" ? msg.label.slice(0, 120) : "");
       else if (msg.mode === "remove") removeGlow();
       else if (msg.mode === "hide") {
         hideGlowForCapture().then(() => sendResponse({}));
         return true;
       }
       sendResponse({});
+      return true;
+    }
+
+    // Asked before the page has anything in it (a tab a click just opened):
+    // answered once it's there.
+    if (!document.body && document.readyState === "loading" && !msg.waited && READS_PAGE.has(msg.type)) {
+      pageParsed(timeFor(msg)).then(() => {
+        try {
+          listener({ ...msg, waited: true }, sender, sendResponse);
+        } catch (e) {
+          sendResponse(failure(e));
+        }
+      });
       return true;
     }
 
@@ -1657,12 +2051,62 @@
       } catch (e) {
         result = { error: `${e?.name || "Error"}: ${e?.message || e}` };
       }
+      if (result?.success && window === window.top) {
+        try {
+          const el = resolveRef(msg.ref);
+          const field = el && (findInputInside(el) || el);
+          if (field) result = { ...result, anchor: anchorOf(field), ...(isSensitiveField(field) ? { sensitive: true } : {}) };
+        } catch {
+          // (Only for profiles.)
+        }
+      }
       sendResponse({ result });
       return true;
     }
 
     if (msg.type === "locateRef") {
       sendResponse({ result: locateRef(msg.ref) });
+      return true;
+    }
+
+    // --- Profiles (see profiles.js) ---
+    if (msg.type === "anchorOfFocus") {
+      const el = focusedElement();
+      const none = !el || el === document.body || el === document.documentElement;
+      sendResponse(none ? {} : { anchor: anchorOf(el), ...(isSensitiveField(el) ? { sensitive: true } : {}) });
+      return true;
+    }
+    if (msg.type === "findAnchor") {
+      waitForAnchor(msg.anchor, msg.waitMs).then(sendResponse, (e) => sendResponse(failure(e)));
+      return true;
+    }
+    if (msg.type === "focusRef") {
+      const el = resolveRef(msg.ref);
+      if (el?.isConnected) {
+        el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+        focusForClick(findInputInside(el) || el);
+      }
+      sendResponse({ focused: Boolean(el?.isConnected) });
+      return true;
+    }
+    if (msg.type === "record") {
+      setRecording(Boolean(msg.on));
+      sendResponse({});
+      return true;
+    }
+
+    // --- Asking the user (request_user_action) ---
+    if (msg.type === "askUser") {
+      try {
+        sendResponse(showAsk(msg));
+      } catch (e) {
+        sendResponse(failure(e));
+      }
+      return true;
+    }
+    if (msg.type === "askUserDone") {
+      endAsk(msg.id);
+      sendResponse({});
       return true;
     }
 
@@ -1724,6 +2168,13 @@
           moveMouseTo(target, mouseInit(x, y, modifiers));
           mouseAt = { x, y };
         }
+        // What it is, to find it again (a profile Claude saves).
+        let anchor = null;
+        try {
+          if (window === window.top) anchor = anchorOf(target);
+        } catch {
+          // (Only for profiles: never in the way of the click.)
+        }
         const newTab = watchForNewTabLink();
         let url;
         try {
@@ -1759,6 +2210,7 @@
         const meant = msg.ref ? resolveRef(msg.ref) : null;
         sendResponse({
           hit: describeElement(target),
+          ...(anchor ? { anchor } : {}),
           ...(tooltipCleared ? { tooltipCleared, reachedRef: !!meant?.contains(target) } : {}),
           ...(url ? { openInNewTab: url } : {}),
           ...(missed ? { missed: target.localName } : {}),

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · Claude MCP in Fayar kitsune</title>
+  <link rel="icon" href="icons/icon16.png">
+  <style>
+    :root {
+      --bg: #f9f9fb;
+      --card: #ffffff;
+      --text: #15141a;
+      --muted: #5b5b66;
+      --border: #e0e0e6;
+      --accent: #0061e0;
+      --ok: #017a40;
+      color-scheme: light dark;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #1c1b22; --card: #2b2a33; --text: #fbfbfe; --muted: #bfbfc9; --border: #3a3944; --accent: #00ddff; --ok: #54ffbd; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 680px; margin: 0 auto; padding: 40px 16px 56px; }
+    header { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+    header img { width: 40px; height: 40px; }
+    h1 { font-size: 22px; margin: 0; }
+    h2 { font-size: 16px; margin: 0 0 6px; }
+    p { margin: 0 0 10px; }
+    .lede { color: var(--muted); margin-bottom: 24px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin-bottom: 12px; }
+    label.category { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; }
+    label.category small { display: block; color: var(--muted); font-size: 12px; }
+    textarea { width: 100%; min-height: 140px; font: 14px/1.5 ui-monospace, Consolas, monospace; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+    h2.part { font-size: 18px; margin: 24px 0 8px; }
+    label.switch { display: flex; gap: 10px; align-items: center; font-weight: 600; margin-bottom: 8px; }
+    .hint { color: var(--muted); font-size: 13px; }
+    button { font: 600 14px/1 system-ui, -apple-system, "Segoe UI", sans-serif; color: #fff; background: var(--accent); border: 0; border-radius: 6px; padding: 10px 16px; cursor: pointer; }
+    #saved { color: var(--ok); margin-left: 10px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="icons/icon48.png" alt="">
+      <h1>Settings</h1>
+    </header>
+
+    <h2 class="part">Headless browsing</h2>
+    <div class="card">
+      <label class="switch"><input type="checkbox" id="headless"><span>Let Claude use a headless Firefox</span></label>
+      <p class="hint">A second Firefox without a window, for work you don't need to watch. It's separate from this one: it has none of your tabs or logins. Claude asks you in its own session before it starts one, and the sites you block below are blocked there too. Off by default. Switching it off closes any that's running.</p>
+      <p id="headless-permission" class="hint" hidden></p>
+    </div>
+
+    <h2 class="part">Blocked sites</h2>
+    <p class="lede">Sites Claude may not open or use in your browser, with all their subdomains. Nothing is blocked unless you choose it here. Claude can't change this list; it's told when a site is blocked, and asked to tell you.</p>
+
+    <div class="card">
+      <h2>Categories</h2>
+      <p class="hint">Common sites of each kind. Add others below.</p>
+      <div id="categories"></div>
+    </div>
+
+    <div class="card">
+      <h2>Your own list</h2>
+      <p class="hint">One site per line, e.g. <code>mybank.com</code>. Subdomains are included.</p>
+      <textarea id="domains" spellcheck="false" placeholder="mybank.com&#10;mail.example.org"></textarea>
+      <p id="invalid" class="hint" hidden></p>
+    </div>
+
+    <p><button id="save">Save</button><span id="saved" hidden>Saved.</span></p>
+  </main>
+  <script src="lib/blocked-sites.js"></script>
+  <script src="lib/headless-setting.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

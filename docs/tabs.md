@@ -25,6 +25,8 @@ Network requests are only recorded from the moment Claude can use a tab: `read_n
 
 A shared tab stays in your window, so Claude can't resize that window, and you may be using the tab while Claude works in it. When Claude needs a tab to itself, `tabs_request_handover` asks you in Claude Code's or Claude Desktop's own prompt (MCP elicitation, so the answer comes from you, not the model). If you agree, the tab moves into Claude's window and its "Claude" group. In an app that can't show that prompt, Claude asks you in the conversation. You can also hand a tab over yourself: right-click it → **Move Tab to Claude's Window**.
 
+When Claude is done, `tabs_release` gives the tab back: it returns to its place in your window (or another of your windows, if that one is closed), and Claude can't use it anymore. The tab and window you're looking at stay in front. A tab you dragged into the group yourself has no such place, so Claude leaves it there for you to drag out.
+
 ### The tab menu
 
 | Right-click a… | Item | Result |
