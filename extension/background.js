@@ -8,9 +8,6 @@ self.addEventListener("unhandledrejection", (event) => {
   event.preventDefault();
 });
 
-// Must match the MCP server's port (host/mcp-server.js, default 18765).
-const SERVER_URL = "ws://127.0.0.1:18765";
-
 // --- State ---
 let serverSocket = null;
 let reconnectTimer = null;
@@ -54,6 +51,7 @@ function connectToServer() {
     stateReady.then(() => {
       if (serverSocket === ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "extension_hello", browserId, version: EXTENSION_VERSION }));
+        tellHeadless().catch(() => {});
       }
     });
     // Servers from 2.0.0 on say their version right away; one that hasn't
@@ -81,6 +79,8 @@ function connectToServer() {
       handleToolRequest(msg.id, msg.tool, msg.args || {}, msg.serverVersion, msg.resent === true, msg.timeLeft);
     } else if (msg.type === "tool_cancel" && msg.id) {
       cancelRequest(msg.id);
+    } else if (msg.type === "headless_settings") {
+      takeHeadlessSettings(msg);
     } else if (msg.type === "server_hello") {
       server.version = String(msg.version || "");
       server.settled = true;
@@ -109,6 +109,7 @@ function connectToServer() {
     server.settled = false;
     updateBadge();
     scheduleReconnect();
+    quitIfAlone();
   };
 }
 
@@ -231,7 +232,10 @@ function debugEvent(kind, tabId, text) {
 
 // A call's arguments, for the debug log, without what Claude typed or entered
 // (a script can set a field's value too).
-const PRIVATE_ARGUMENTS = { computer: ["text"], form_input: ["value"], handle_dialog: ["promptText"], upload_files: ["files"], javascript_tool: ["text"] };
+const PRIVATE_ARGUMENTS = {
+  computer: ["text"], form_input: ["value"], handle_dialog: ["promptText"], upload_files: ["files"], javascript_tool: ["text"],
+  wait_for: ["text"], record_profile: ["values"],
+};
 function describeArguments(tool, args) {
   const shown = { ...args };
   for (const name of (Object.hasOwn(PRIVATE_ARGUMENTS, tool) && PRIVATE_ARGUMENTS[tool]) || []) {
@@ -789,6 +793,7 @@ chrome.webRequest.onBeforeRequest.addListener(
       type: details.type || "Other",
       timestamp: Date.now(),
       requestId: details.requestId,
+      from: details.documentUrl || details.originUrl || "",
     });
     if (reqs.length > 1000) reqs.splice(0, reqs.length - 1000);
     networkRequests.set(details.tabId, reqs);
@@ -867,6 +872,10 @@ function stepTimeout(request) {
 // and the first to answer would count.
 async function sendContentMessage(tabId, message, timeoutMs = CONTENT_TIMEOUT_MS, frameId = 0) {
   const deadline = Date.now() + timeoutMs;
+  // A frame can show a site the user blocked, on a page that isn't one: it
+  // refuses then (the page itself is checked in runInTab).
+  const hosts = frameId ? blockedHosts() : [];
+  if (hosts.length) message = { ...message, blockedHosts: hosts };
   const send = async () => {
     let timer;
     const late = new Promise((resolve, reject) => {
@@ -884,6 +893,13 @@ async function sendContentMessage(tabId, message, timeoutMs = CONTENT_TIMEOUT_MS
     if (response?.error === "expired") {
       const err = new Error("The page was too busy to take this in time; it wasn't done.");
       err.notDone = true;
+      throw err;
+    }
+    if (response?.blocked) {
+      const rule = blockedSiteOf(`https://${response.blocked}/`) || { site: response.blocked };
+      const err = new Error(`that's in a frame: ${blockedSiteText(rule).replace(/^Error: /, "")}`);
+      err.notDone = true;
+      err.blocked = true;
       throw err;
     }
     // Humanized input stopped on its way there (see content.js).
@@ -925,14 +941,18 @@ async function sendContentMessage(tabId, message, timeoutMs = CONTENT_TIMEOUT_MS
 
 // Why a call shouldn't go on acting on the tab, if there's a reason.
 function stopReason(tabId, request) {
-  if (!isControlledNow(tabId)) return "the user took this tab back";
+  // (A profile the user plays runs only while the tab is shared too: see
+  // playForUser in profiles.js.)
+  if (!isControlledNow(tabId)) return request.playbackTab ? "the tab isn't shared with Claude anymore" : "the user took this tab back";
+  if (request.stoppedByUser) return "the user pressed Stop in the tab";
   if (request.cancelled) return "the call was cancelled";
   if (Date.now() >= request.deadline) return "the call ran out of time";
   return null;
 }
 
 // Frames a page is shown with, all levels of them, in the coordinates of the
-// top page: [{ frameId, x, y }]. A frame that doesn't answer in time is left
+// top page: [{ frameId, x, y, top }], top being the page's own frame it's in
+// (or is). A frame that doesn't answer in time is left
 // out. Few are looked at: a page can have hundreds of ad frames.
 const MAX_FRAME_DEPTH = 4;
 const MAX_FRAMES = 20;
@@ -944,7 +964,7 @@ async function shownFrames(tabId) {
   for (let depth = 0; depth < MAX_FRAME_DEPTH && level.length; depth++) {
     const lists = await Promise.all(level.map(async (parent) => {
       const resp = await sendContentMessage(tabId, { type: "listFrames" }, FRAME_TIMEOUT_MS, parent.frameId).catch(() => null);
-      return (resp?.result || []).map((f) => ({ frameId: f.frameId, x: parent.x + f.x, y: parent.y + f.y }));
+      return (resp?.result || []).map((f) => ({ frameId: f.frameId, x: parent.x + f.x, y: parent.y + f.y, top: parent.top ?? f.frameId }));
     }));
     level = lists.flat().slice(0, MAX_FRAMES - frames.length);
     frames.push(...level);
@@ -1025,16 +1045,22 @@ function setGlow(tabId, mode) {
   chrome.tabs.sendMessage(tabId, { type: "glow", mode }, { frameId: 0 }).catch(() => {});
 }
 
-// While a tool is working in a shared tab, its dialogs are answered for the
-// longest a tool call can take; when it's done, for SHARED_DIALOG_WINDOW_MS
-// more. (Not "always" during the call: if the extension stopped mid-call,
-// the page would keep answering dialogs for good.)
-const TOOL_CALL_MAX_MS = 70000;
-const workingTabs = new Map(); // tabId -> tool calls working in it
+// While a tool is working in a shared tab, its dialogs are answered until the
+// call must be done, and SHARED_DIALOG_WINDOW_MS more; when it's done, for
+// that long after. (Not "always" during the call: if the extension stopped
+// mid-call, the page would keep answering dialogs for good.)
+const workingTabs = new Map(); // tabId -> the requests of the tool calls working in it
+// tabId -> until when its dialogs are the user's, whatever Claude did there
+// just before: while they do what Claude asked them to (request_user_action).
+const usersTurn = new Map();
 
 function dialogDeadline(tabId, kind) {
+  const working = workingTabs.get(tabId);
+  if (usersTurn.get(tabId) > Date.now()) return 0;
+  // (And while they record a profile there, in any tab.)
+  if (!working?.size && recording?.tabId === tabId) return 0;
   if (kind === "own") return ALWAYS;
-  if (workingTabs.get(tabId)) return Date.now() + TOOL_CALL_MAX_MS;
+  if (working?.size) return Math.max(...[...working].map((request) => request.deadline)) + SHARED_DIALOG_WINDOW_MS;
   return (lastWorkAt.get(tabId) || 0) + SHARED_DIALOG_WINDOW_MS;
 }
 
@@ -1078,7 +1104,7 @@ async function callPageHooks(tabId, settings, frameId) {
   const starting = !releasing && !startedTabs.has(tabId);
   if (starting) startedTabs.add(tabId);
   if (starting || (releasing && startedTabs.delete(tabId))) saveStartedTabs();
-  const sent = { recording: true, ...settings, ...(starting ? { forget: true } : {}) };
+  const sent = { recording: true, tellAnswers: !releasing && recording?.tabId === tabId, ...settings, ...(starting ? { forget: true } : {}) };
   const run = (target, args, timeoutMs) => {
     const call = chrome.scripting
       .executeScript({
@@ -1109,8 +1135,10 @@ async function callPageHooks(tabId, settings, frameId) {
   }
   return {
     busy,
-    dialogs: records.flatMap((r) => r.dialogs || []),
+    // (Not those of a frame showing a site the user blocked.)
+    dialogs: records.flatMap((r) => r.dialogs || []).filter((d) => !blockedSiteOf(String(d?.url ?? ""))),
     dropped: records.reduce((sum, r) => sum + (Number(r.dropped) || 0), 0),
+    waiting: records.some((r) => r.waiting > 0), // answers given in advance, not used yet
   };
 }
 
@@ -1124,6 +1152,7 @@ async function callPageHooks(tabId, settings, frameId) {
 // is shared again, Claude sees only what happens from then on.
 function releasePage(tabId) {
   hookedTabs.delete(tabId);
+  stoppedTabs.delete(tabId);
   setGlow(tabId, "remove");
   // Frames too: humanized input in one stops before pressing (see content.js).
   chrome.tabs.sendMessage(tabId, { type: "released" }).catch(() => {});
@@ -1194,21 +1223,26 @@ async function showInClaudesWindow(tab) {
 }
 
 // Tools that work inside a tab's page get the glow, page hooks, and a report
-// of any dialogs the page opened.
-async function startPageWork(tabId, kind, request) {
-  lastWorkAt.set(tabId, Date.now());
-  workingTabs.set(tabId, (workingTabs.get(tabId) || 0) + 1);
+// of any dialogs the page opened. onlyWaits: the tool does nothing in the page
+// (wait_for), so in a shared tab its dialogs stay the user's meanwhile.
+async function startPageWork(tabId, kind, request, onlyWaits = false) {
+  if (!onlyWaits) {
+    if (usersTurn.get(tabId) !== Infinity) usersTurn.delete(tabId);
+    lastWorkAt.set(tabId, Date.now());
+    if (!workingTabs.has(tabId)) workingTabs.set(tabId, new Set());
+    workingTabs.get(tabId).add(request);
+  }
   const before = await callPageHooks(tabId, { answerUntil: dialogDeadline(tabId, kind) });
   if (isControlledNow(tabId)) setGlow(tabId, "show");
+  // (Stopped by the user, the glow stays away, with its Stop button.)
   const keepGlowing = setInterval(() => {
-    if (isControlledNow(tabId)) setGlow(tabId, "show");
+    if (isControlledNow(tabId) && !request.stoppedByUser) setGlow(tabId, "show");
   }, 2000);
   return async function finish(result) {
     clearInterval(keepGlowing);
-    const left = workingTabs.get(tabId) - 1;
-    if (left > 0) workingTabs.set(tabId, left);
-    else workingTabs.delete(tabId);
-    lastWorkAt.set(tabId, Date.now());
+    workingTabs.get(tabId)?.delete(request);
+    if (!workingTabs.get(tabId)?.size) workingTabs.delete(tabId);
+    if (!onlyWaits) lastWorkAt.set(tabId, Date.now());
     // The user may have taken the tab back while the tool ran: then it stays
     // released, and neither its dialogs nor what the tool found there are
     // Claude's to see anymore.
@@ -1236,10 +1270,14 @@ async function startPageWork(tabId, kind, request) {
         `The user took tab ${tabId} back while this was running. It may have been done, but what it found there isn't shown. Use tabs_context_mcp to see the tabs you can use.`
       );
     }
-    setGlow(tabId, "show"); // it fades out a few seconds after the last refresh
+    if (!request.stoppedByUser) setGlow(tabId, "show"); // it fades out a few seconds after the last refresh
     const after = await callPageHooks(tabId, { answerUntil: dialogDeadline(tabId, now.kind) });
+    // What the page was told, for a profile Claude saves (see profiles.js).
+    request.dialogAnswers = (after?.dialogs || []).filter((d) => d.type !== "alert").map((d) => ({
+      answer: { OK: "ok", "OK with its default text": "ok", "OK with your text": "text", Cancel: "cancel" }[d.answer], question: String(d.message ?? ""), url: String(d.url ?? ""),
+    })).filter((d) => d.answer);
     const note = describeDialogs(
-      [...(before?.dialogs || []), ...(after?.dialogs || [])],
+      [...(before?.dialogs || []), ...(request.dialogs || []), ...(after?.dialogs || [])],
       (before?.dropped || 0) + (after?.dropped || 0)
     );
     if (note && result?.content) addNote(result, note);
@@ -1256,7 +1294,11 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     if (sender.frameId === 0) keyFrames.delete(sender.tab.id); // its frames are gone
     const { kind } = await tabControl(sender.tab.id);
     // (report: false: this can come during a tool, whose report they're for.)
-    if (kind) await callPageHooks(sender.tab.id, { answerUntil: dialogDeadline(sender.tab.id, kind), report: false }, sender.frameId);
+    // (A profile's answers to what this page asks: see profiles.js.)
+    const given = sender.frameId === 0 ? nextPageAnswers.get(sender.tab.id) : null;
+    const answerUntil = Math.max(given?.until || 0, dialogDeadline(sender.tab.id, kind));
+    if (kind) await callPageHooks(sender.tab.id, { answerUntil, report: false, ...(given ? { nextAnswer: given.answers } : {}) }, sender.frameId);
+    if (given && nextPageAnswers.get(sender.tab.id) === given) nextPageAnswers.delete(sender.tab.id);
   })();
 });
 
@@ -1409,7 +1451,7 @@ async function takeScreenshotNow(tabId, request, { rect, scale, keep = true } = 
       capturing.set(tabId, left);
     } else {
       capturing.delete(tabId);
-      if (isControlledNow(tabId)) setGlow(tabId, "show");
+      if (isControlledNow(tabId) && !request.stoppedByUser) setGlow(tabId, "show");
     }
   }
 
@@ -1436,6 +1478,11 @@ function sleep(ms) {
 async function openLinkInNewTab(fromTabId, kind, url) {
   // Web pages only, as with navigate: not local files or other schemes.
   if (!/^https?:/i.test(url)) throw new Error(`the link goes to ${url.split(":")[0]}:, which Claude doesn't open`);
+  // (A profile the user plays stays in its tab: it doesn't follow a link
+  // into a new one.)
+  if (userPlaybacks.has(fromTabId)) throw new Error(`the link opens a new tab (${url}), which a profile doesn't follow`);
+  const blocked = blockedSiteOf(url);
+  if (blocked) throw new Error(`the link wasn't opened: ${blockedSiteText(blocked).replace(/^Error: /, "")}`);
   if (!isControlledNow(fromTabId)) throw new Error("the user took this tab back, so the link wasn't opened");
   const from = await chrome.tabs.get(fromTabId);
   const tab = await chrome.tabs.create({
@@ -1533,6 +1580,8 @@ async function addGifFrame(request, result) {
   const step = request.gifStep;
   const rec = gifRecordings.get(request.session);
   if (!rec?.recording || result?.isError || !isControlledNow(step.tabId)) return;
+  // The action may have led to a site the user blocked: no picture of that.
+  const onBlockedSite = async () => blockedSiteOf((await chrome.tabs.get(step.tabId).catch(() => null))?.url);
   if (rec.frames.length >= GIF_MAX_FRAMES) {
     rec.dropped++;
     rec.at = Date.now(); // still in use
@@ -1544,6 +1593,7 @@ async function addGifFrame(request, result) {
     if (Date.now() > request.deadline - 3000) return;
     try {
       await sleep(GIF_SETTLE_MS);
+      if (await onBlockedSite()) return;
       // No longer than the call has: the answer doesn't wait for it.
       const left = Math.max(0, request.deadline - Date.now() - 1000);
       const shot = await Promise.race([
@@ -1556,6 +1606,7 @@ async function addGifFrame(request, result) {
       return;
     }
   }
+  if (await onBlockedSite()) return;
   if (gifRecordings.get(request.session) !== rec || !rec.recording) return;
   if (rec.frames.length >= GIF_MAX_FRAMES) {
     rec.dropped++;
@@ -1825,13 +1876,25 @@ const toolHandlers = {
     }
     const tabs = await moveTabsToClaude(ids);
     return textResult(
-      `Handed over ${tabs.length} tab${tabs.length === 1 ? "" : "s"}: now in Claude's tab group, in its window:\n` + tabs.map(tabLine).join("")
+      `Handed over ${tabs.length} tab${tabs.length === 1 ? "" : "s"}: now in Claude's tab group, in its window:\n` + tabs.map(tabLine).join("") +
+        "They're still the user's: when you're done, give each one back with tabs_release, which puts it back where it was."
     );
   },
 
+  // A shared tab, or one of the user's that was moved into Claude's group:
+  // that one goes back where it was. (tabOrigins knows those.)
   async tabs_release(args, { kind }) {
     if (kind === "own") {
-      return errorResult(`Tab ${args.tabId} is one of Claude's own tabs. Use tabs_close_mcp to close it.`);
+      if (!tabOrigins.has(args.tabId)) {
+        return errorResult(
+          `Tab ${args.tabId} is one of Claude's own tabs: it wasn't handed over, so there's no place to give it back to. If you opened it, close it with tabs_close_mcp. If it's a tab the user put in Claude's group, leave it open: they can drag it out.`
+        );
+      }
+      await moveTabsToUser([args.tabId], { quietly: true });
+      await unshareTab(args.tabId);
+      return textResult(
+        `Gave tab ${args.tabId} back to the user: it's out of Claude's tab group and back where it was (in another window, if that one is gone). You can't use it anymore.`
+      );
     }
     await unshareTab(args.tabId);
     return textResult(`Released tab ${args.tabId}: it's the user's again, and you can't use it anymore.`);
@@ -1900,6 +1963,9 @@ const toolHandlers = {
       } catch {
         return errorResult(`Invalid URL: "${url}". Could not parse as a valid URL.`);
       }
+      // (A profile the user plays may go there: it's blocked for Claude.)
+      const blocked = !request?.playbackTab && blockedSiteOf(targetUrl);
+      if (blocked) return errorResult(blockedSiteText(blocked));
     }
 
     // Wait for this navigation's "complete", not one still on its way from
@@ -1977,9 +2043,13 @@ const toolHandlers = {
     const group = await findClaudeGroup();
     const tabs = group && tab.groupId === group.id ? await tabsInGroup(group) : [tab];
     const loading = tab.status !== "complete" ? " (still loading)" : "";
+    // (Back, forward or a redirect can land there.)
+    const landedBlocked = blockedSiteOf(tab.url);
     const text =
       `Navigated to ${tab.url}${loading}${busyNote}.\n## Pages\n` +
-      tabs.map((t, i) => `${i + 1}: ${t.url}${t.id === current ? " [selected]" : ""}`).join("\n");
+      tabs.map((t, i) => `${i + 1}: ${t.url}${t.id === current ? " [selected]" : ""}`).join("\n") +
+      (landedBlocked ? `\n\n${blockedSiteText(landedBlocked, current)}` : "");
+    request.profileStep = targetUrl ? { action: "navigate", url: targetUrl } : { action: "navigate", url: tab.url, back: true };
 
     request.gifStep = { tabId: current, label: `Go to ${URL.canParse(tab.url) ? new URL(tab.url).host || tab.url : tab.url}` };
     return textResult(text);
@@ -2015,7 +2085,7 @@ const toolHandlers = {
     let coveredBy = null; // what was on top of the ref's element when it was located
     if (args.ref && !coordinate && (action in CLICKS || action === "hover" || action === "scroll")) {
       startFrame = refFrame(args.ref);
-      const resp = await inPage({ type: "locateRef", ref: args.ref }, startFrame);
+      const resp = await inPage({ type: "locateRef", ref: args.ref, spot: args.spot }, startFrame);
       const loc = resp?.result;
       if (!loc) return errorResult(`Could not resolve ref "${args.ref}" to coordinates.`);
       if (loc.error) return errorResult(`Error: ${loc.error}`);
@@ -2087,6 +2157,12 @@ const toolHandlers = {
         }, startFrame);
         if (resp.outside) return outside(...coordinate);
         if (resp.error) return errorResult(`Error: ${resp.error}`);
+        // What was clicked, to find it again (a profile Claude saves: see
+        // profiles.js). In the page itself only.
+        if (resp.anchor && !resp.frameId) {
+          request.profileStep = { action, target: resp.anchor, wait: resp.wait, spot: resp.spot, state: resp.state, ...(args.modifiers ? { modifiers: args.modifiers } : {}) };
+        }
+        request.frameStep = Boolean(resp.frameId);
         // Keys go where the click put the focus.
         if (resp.frameId) keyFrames.set(tabId, resp.frameId);
         else keyFrames.delete(tabId);
@@ -2099,7 +2175,11 @@ const toolHandlers = {
           ? `. Nothing was there but the page itself (<${resp.missed}>): if you meant an element, check its position in a new screenshot`
           : "";
         const loaded = await settle(request, { expect: !resp.openInNewTab });
-        return textResult(`${verb} ${at}${refNote}${coveredNote(resp)}${opened}${missed}${loaded}`);
+        const covered = coveredNote(resp);
+        // (For a profile being played, which stops here: see profiles.js.)
+        if (covered) request.fellShort = `${resp.tooltipCleared ? resp.hit : coveredBy} is on top of it and got the click instead`;
+        else if (missed) request.fellShort = "the click landed on nothing but the page itself";
+        return textResult(`${verb} ${at}${refNote}${covered}${opened}${missed}${loaded}`);
       }
 
       case "hover": {
@@ -2119,6 +2199,8 @@ const toolHandlers = {
         if (!args.text)
           return errorResult("Error: text is required for type action");
         const frameId = await keyFrame(tabId);
+        const focus = frameId ? null : await focusAnchor(tabId);
+        let secret = Boolean(focus?.sensitive); // a password or a code: also one that a Tab in the text led to
         let inserted = 0;
         let handled = 0; // taken by the page's own key handlers, with no text field focused
         let typed = 0;
@@ -2130,6 +2212,7 @@ const toolHandlers = {
         // only while the tab is still Claude's and the page answers. When
         // the page didn't confirm a character, it may still have been typed.
         const stopped = async (why, { finishEdit = true, unsure = false } = {}) => {
+          request.fellShort = `only the first ${typed} of ${chars.length} characters were typed: ${why}`;
           if (finishEdit && typed && isControlledNow(tabId)) {
             await sendContentMessage(tabId, { type: "endTyping" }, 2000, frameId).catch(() => {});
           }
@@ -2157,6 +2240,7 @@ const toolHandlers = {
           typed++;
           if (resp?.inserted) inserted++;
           if (resp?.handled) handled++;
+          secret ||= Boolean(resp?.sensitive);
           submitted ||= !!resp?.submitted;
           // The first key went into no text field, and none has the focus:
           // the rest would only set off the page's shortcuts (one-key ones,
@@ -2178,7 +2262,8 @@ const toolHandlers = {
         // mustn't turn that into a failure (typing it again would double it).
         let changeNote = "";
         try {
-          await sendContentMessage(tabId, { type: "endTyping" }, stepTimeout(request), frameId);
+          const resp = await sendContentMessage(tabId, { type: "endTyping" }, stepTimeout(request), frameId);
+          secret ||= Boolean(resp?.sensitive);
         } catch {
           if (!submitted) changeNote = " (the page didn't answer afterwards, so the field may not have had its change event)";
         }
@@ -2189,15 +2274,19 @@ const toolHandlers = {
           );
         }
         if (handled) {
+          request.fellShort = "the page's own key handlers took what was typed";
           return textResult(
             `Sent the keys for ${shown}; ${handled} of the ${chars.length} went to the page's own key handlers, with no text field focused (an app that takes keys itself, or its shortcuts). Check the page.`
           );
         }
         if (inserted < chars.length) {
+          request.fellShort = `only ${inserted} of the ${chars.length} characters went into a text field`;
           return textResult(
             `Only ${inserted} of the ${chars.length} characters of ${shown} went into a text field: there was none with the focus for the others. Check the field.`
           );
         }
+        request.frameStep = Boolean(frameId);
+        if (focus?.anchor) request.profileStep = { action: "type", target: focus.anchor, wait: focus.wait, ...(secret ? { sensitive: true } : { text: args.text, empty: focus.empty }) };
         return textResult(`Typed ${shown}${submitted ? " (Enter submitted the form)" : ""}${changeNote}`);
       }
 
@@ -2205,16 +2294,21 @@ const toolHandlers = {
         if (!args.text)
           return errorResult("Error: text is required for key action");
         const frameId = await keyFrame(tabId);
+        const focus = frameId ? null : await focusAnchor(tabId);
         const repeat = Math.min(Math.floor(args.repeat) || 1, 100);
         const keys = args.text.split(" ").filter(Boolean);
         const total = repeat * keys.length;
         const settle = watchNavigation(tabId, request);
         let pressed = 0;
         let submitted = false;
+        let sensitive = !focus || focus.sensitive; // where a key went: a password or a code, or who knows what
         const noDefault = new Set(); // keys that only reached the page's handlers
-        const stopped = (why, unsure = false) => textResult(
-          `Pressed ${pressed} of ${total} keys, then stopped: ${why}.${unsure ? " The next key may or may not have been pressed: check the page before pressing the rest." : ""}`
-        );
+        const stopped = (why, unsure = false) => {
+          request.fellShort = `only ${pressed} of ${total} keys were pressed: ${why}`;
+          return textResult(
+            `Pressed ${pressed} of ${total} keys, then stopped: ${why}.${unsure ? " The next key may or may not have been pressed: check the page before pressing the rest." : ""}`
+          );
+        };
         for (let r = 0; r < repeat; r++) {
           for (const keyStr of keys) {
             if (!isControlledNow(tabId)) return stopped("the user took this tab back");
@@ -2234,6 +2328,7 @@ const toolHandlers = {
             }
             pressed++;
             if (resp?.noDefault) noDefault.add(keyStr);
+            sensitive ||= resp?.sensitive;
             submitted ||= !!resp?.submitted;
             try {
               await sendContentMessage(tabId, {
@@ -2243,7 +2338,8 @@ const toolHandlers = {
             } catch (err) {
               // Enter can take the page away: nothing's left to release it
               // in, or to press the rest in.
-              if (submitted && pressed === total) break;
+              const gone = submitted || (key === "Enter" && (await chrome.tabs.get(tabId).catch(() => null))?.status === "loading");
+              if (gone && pressed === total) break;
               if (submitted) return stopped("Enter submitted the form, and the page went away");
               return stopped(`the page stopped responding while that key was being released (${err.message})`);
             }
@@ -2253,12 +2349,21 @@ const toolHandlers = {
           }
         }
         // A field changed by keys gets its change event, as after typing.
-        await sendContentMessage(tabId, { type: "endTyping" }, 2000, frameId).catch(() => {});
+        const ended = await sendContentMessage(tabId, { type: "endTyping" }, 2000, frameId).catch(() => null);
+        sensitive ||= ended?.sensitive;
         const loaded = await settle(request, { expect: submitted });
         const notes = [
           ...(submitted ? [" (Enter submitted the form)"] : []),
           ...(noDefault.size ? [` (${[...noDefault].join(", ")} only reached the page's own key handlers: synthetic keys don't do what they do in Firefox itself, like copying or browser shortcuts)`] : []),
         ];
+        // (A code entered key by key isn't kept, as when it's typed.)
+        const secret = sensitive && !keys.every((k) => /^(?:shift\+)?(?:enter|return|tab|escape|esc)$/i.test(k));
+        request.frameStep = Boolean(frameId);
+        if (!frameId) {
+          request.profileStep = secret
+            ? { action: "type", target: focus?.anchor, wait: focus?.wait, sensitive: true }
+            : { action: "key", key: args.text, wait: focus?.wait, ...(repeat > 1 ? { repeat } : {}), ...(focus?.anchor ? { target: focus.anchor } : {}) };
+        }
         return textResult(`Pressed ${total} key${total > 1 ? "s" : ""}: ${args.text}${notes.join("")}${loaded}`);
       }
 
@@ -2332,6 +2437,7 @@ const toolHandlers = {
         });
         if (resp.outside) return outside(sx, sy);
         if (resp.error) return errorResult(`Error: ${resp.error}`);
+        request.dragStep = true; // (not in a profile: see profiles.js)
         const dropNote = resp.dropped === false ? " (a browser drag: the page didn't accept the drop there)" : "";
         return textResult(`Dragged from (${sx}, ${sy}) to (${ex}, ${ey})${dropNote}`);
       }
@@ -2501,15 +2607,23 @@ const toolHandlers = {
   async form_input(args, control, request) {
     const { ref, value, tabId } = args;
 
-    const resp = await sendContentMessage(tabId, { type: "setFormValue", ref, value }, stepTimeout(request), refFrame(ref));
+    const resp = await sendContentMessage(tabId, { type: "setFormValue", ref, value, ...(request.playing ? { playing: true } : {}) }, stepTimeout(request), refFrame(ref));
     const result = resp?.result;
 
     if (result?.error) return errorResult(`Error: ${result.error}`);
     if (!result) return errorResult("Error: the page gave no answer, so it's not known whether the value was set.");
+    request.frameStep = Boolean(refFrame(ref));
+    if (result.anchor && !refFrame(ref)) {
+      request.profileStep = { action: "fill", target: result.anchor, wait: result.wait, ...(result.sensitive ? { sensitive: true } : { value: String(value) }) };
+    }
     if (result.adjusted) {
+      // (Written another way, as with a phone number, it's the same value.)
+      const bare = (v) => String(v).normalize("NFKC").toLowerCase().replace(/[\s()]+|,(?=\d{3}(?!\d))|(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, "");
+      if (bare(result.value) !== bare(value)) request.fellShort = `the field holds "${redactString(String(result.value).slice(0, 80))}", not the profile's value`;
       return textResult(`Set ${ref}, but the field holds "${result.value}", not "${value}" (out of its range, or changed by the field or the page).`);
     }
-    return textResult(`Set ${ref} to "${value}". Result: ${JSON.stringify(result)}`);
+    const { anchor, sensitive, wait, ...shown } = result; // (for profiles only)
+    return textResult(`Set ${ref} to "${value}". Result: ${JSON.stringify(shown)}`);
   },
 
   async javascript_tool(args, control, request) {
@@ -2540,7 +2654,8 @@ const toolHandlers = {
     if (res.busy) return errorResult("Error: the page didn't answer in time; it may be busy, e.g. with a script that's still running.");
 
     // A page can write what its hooks recorded (see describeDialogs).
-    let logs = res.logs.slice(-MAX_LOGS_READ).map((m) => ({
+    // (Not those of a frame showing a site the user blocked.)
+    let logs = res.logs.filter((m) => !blockedSiteOf(String(m.url ?? ""))).slice(-MAX_LOGS_READ).map((m) => ({
       id: m.id,
       level: LOG_LEVELS.has(m.level) ? m.level : "log",
       text: String(m.text ?? "").slice(0, MAX_LOG_TEXT),
@@ -2570,7 +2685,8 @@ const toolHandlers = {
     const { tabId, urlPattern, clear } = args;
     const limit = args.limit >= 1 ? args.limit : 100;
 
-    let reqs = networkRequests.get(tabId) || [];
+    // (Not those to a site the user blocked, or from a frame showing one.)
+    let reqs = (networkRequests.get(tabId) || []).filter((r) => !blockedSiteOf(r.url) && !blockedSiteOf(r.from));
 
     if (urlPattern) {
       reqs = reqs.filter((r) => r.url.includes(urlPattern));
@@ -2947,7 +3063,10 @@ function typingPause(typed, speed) {
 async function keyFrame(tabId) {
   const frameId = keyFrames.get(tabId) ?? 0;
   if (!frameId) return 0;
-  const there = await sendContentMessage(tabId, { type: "listFrames" }, FRAME_TIMEOUT_MS, frameId).catch(() => null);
+  const there = await sendContentMessage(tabId, { type: "listFrames" }, FRAME_TIMEOUT_MS, frameId).catch((err) => {
+    if (err.blocked) throw err; // (not to the page instead)
+    return null;
+  });
   if (there) return frameId;
   keyFrames.delete(tabId);
   return 0;
@@ -2991,11 +3110,13 @@ const TAB_TOOLS = new Set([
   "javascript_tool", "read_console_messages", "read_network_requests",
   "resize_window", "handle_dialog", "tabs_close_mcp", "tabs_release",
   "set_tab_focus", "upload_image", "upload_files", "gif_creator",
+  "wait_for", "request_user_action", "record_profile",
 ]);
 // Of those, the ones that work inside the page.
 const PAGE_TOOLS = new Set([
   "navigate", "computer", "read_page", "get_page_text", "find", "form_input",
   "javascript_tool", "read_console_messages", "handle_dialog", "upload_image", "upload_files",
+  "wait_for",
 ]);
 
 // --- Tool dispatch ---
@@ -3003,6 +3124,11 @@ const PAGE_TOOLS = new Set([
 // before, so that its answer, and the cleanup after it, still arrive. The
 // time counts from when the request arrived.
 const TOOL_DEADLINE_MS = 55000;
+// Tools the server gives longer (see callTimeoutFor there): waiting for the
+// page or the user, and playing a profile. The server says how long in
+// timeLeft; this is the most they get.
+const LONG_TOOLS = new Set(["wait_for", "request_user_action", "record_profile"]);
+const LONG_CALL_MAX_MS = 610000;
 const TYPING_MARGIN_MS = 3000; // type and key stop this long before the deadline
 const MIN_BUDGET_MS = 1000; // a call resent with less than this isn't started
 // A server resends a call 5 s after the connection dropped; one not resent
@@ -3028,8 +3154,10 @@ async function handleToolRequest(id, tool, args, serverVersion, resent, timeLeft
   if (!args || typeof args !== "object") args = {};
   // What a tool knows about its call: the server that sent it, when it must
   // be done by, and whether the user cancelled it (see cancelRequest).
+  // (A tool that waits, for the page or for the user, can be given minutes.)
+  const cap = LONG_TOOLS.has(tool) ? LONG_CALL_MAX_MS : TOOL_DEADLINE_MS;
   const budget = typeof timeLeft === "number"
-    ? Math.max(0, Math.min(TOOL_DEADLINE_MS, timeLeft - (60000 - TOOL_DEADLINE_MS)))
+    ? Math.max(0, Math.min(cap, timeLeft - (60000 - TOOL_DEADLINE_MS)))
     : TOOL_DEADLINE_MS;
   const request = { serverVersion, session: sessionOf(id), deadline: Date.now() + budget, budget, cancelled: false, resent };
   await stateReady;
@@ -3109,7 +3237,10 @@ async function handleToolRequest(id, tool, args, serverVersion, resent, timeLeft
 function cancelRequest(id) {
   stateReady.then(() => {
     const request = runningRequests.get(id);
-    if (request) request.cancelled = true;
+    if (request) {
+      request.cancelled = true;
+      request.wake?.(); // a tool that waits (see waits.js)
+    }
   });
 }
 
@@ -3152,7 +3283,10 @@ async function runTool(tool, handler, args, request) {
 async function runInTab(tool, handler, args, request) {
   let finish = null;
   // (An export of a GIF onto the page works in the page, as upload_image does.)
-  const pageTool = PAGE_TOOLS.has(tool) || (tool === "gif_creator" && args.action === "export" && Boolean(args.coordinate || args.ref));
+  const pageTool = PAGE_TOOLS.has(tool) || (tool === "gif_creator" && args.action === "export" && Boolean(args.coordinate || args.ref)) ||
+    (tool === "record_profile" && args.action === "play");
+  // (Listing profiles needs no tab.)
+  const inTab = TAB_TOOLS.has(tool) && !(tool === "record_profile" && args.action === "list");
   // Why a tool can't work in the tab as it is now, if there's a reason.
   const refused = (control) => {
     if (!control.tab) {
@@ -3168,16 +3302,25 @@ async function runInTab(tool, handler, args, request) {
     if (pageTool && tool !== "navigate" && /^moz-extension:/i.test(control.tab.url || "")) {
       return errorResult(`Tab ${args.tabId} shows an extension page, which Claude can't use. Navigate it to a web page first.`);
     }
+    // A site the user blocked: only navigating away, closing the tab or
+    // giving it back (see blocked-sites.js).
+    const blocked = !TOOLS_ON_BLOCKED_SITES.has(tool) && blockedSiteOf(control.tab.url);
+    if (blocked) return errorResult(blockedSiteText(blocked, args.tabId));
     return null;
   };
   try {
     let control = null;
-    if (TAB_TOOLS.has(tool)) {
+    if (inTab) {
+      await blockedSitesReady;
+      request.tabId = args.tabId; // for the Stop button (see stopTab)
       control = await tabControl(args.tabId);
       const no = refused(control);
       if (no) return no;
+      // The user pressed Stop in the tab, with nothing running there: the
+      // next call is the one stopped.
+      if (!TOOLS_AFTER_STOP.has(tool) && takeStop(args.tabId)) return errorResult(stoppedText(args.tabId, false));
       if (pageTool) {
-        finish = await startPageWork(args.tabId, control.kind, request);
+        finish = await startPageWork(args.tabId, control.kind, request, tool === "wait_for");
         // That waits seconds for a busy page. A lot can change meanwhile, and
         // nothing has happened yet: this is the moment to stop.
         control = await tabControl(args.tabId);
@@ -3199,9 +3342,13 @@ async function runInTab(tool, handler, args, request) {
     let result;
     try {
       result = await Promise.race([handler(args, control, request), overtime]);
+    } catch (err) {
+      if (!request.stoppedByUser) throw err;
     } finally {
       clearTimeout(timer);
     }
+    // Whatever it got to: the user wants Claude to stop and listen.
+    if (request.stoppedByUser) result = errorResult(stoppedText(args.tabId, true));
     if (finish) {
       const done = finish;
       finish = null;
@@ -3209,6 +3356,7 @@ async function runInTab(tool, handler, args, request) {
     }
     // (After finish: a result the user took the tab back during is no frame.)
     if (request.gifStep) await addGifFrame(request, result);
+    if ((request.profileStep || request.frameStep || request.dragStep) && !result?.isError) noteClaudeStep(args.tabId, request, control?.tab?.url);
     return result;
   } finally {
     // Cut short (an error, or the deadline): clean up without waiting on a
@@ -3232,6 +3380,10 @@ const REPEATABLE_TOOLS = new Set([
   "tabs_context_mcp", "read_page", "get_page_text", "find", "resize_window", "update_plan",
   "switch_browser", "set_tab_focus",
   "get_config", "set_config",
+  // (Asked by the server for headless browsing: see headless.js.)
+  "headless_state", "headless_files", "headless_remember",
+  // (It only reads; run again, it waits again.)
+  "wait_for",
   // (Even when it empties the log: run again, it shows what came since. Not
   // journaled, the log it returns isn't kept on disk.)
   "debug",
@@ -3253,6 +3405,8 @@ function isRepeatable(tool, args) {
   if (tool === "gif_creator") return !(args.action === "export" && (args.coordinate || args.ref));
   // (Its answer names the site the user is asked about: it must be there.)
   if (tool === "upload_files") return args.check === true;
+  // (Saving again keeps the same profile under its name.)
+  if (tool === "record_profile") return args.action !== "play";
   return REPEATABLE_TOOLS.has(tool) || (tool === "computer" && REPEATABLE_ACTIONS.has(args.action));
 }
 
@@ -3260,7 +3414,8 @@ function isRepeatable(tool, args) {
 // gave a prompt (a password, say). (handle_dialog's answer can carry the
 // text given to a prompt; a script's result, a field's value.)
 function hidesInput(tool, args) {
-  if (tool === "form_input" || tool === "handle_dialog" || tool === "upload_files" || tool === "javascript_tool") return true;
+  if (tool === "form_input" || tool === "handle_dialog" || tool === "upload_files" || tool === "javascript_tool" || tool === "wait_for") return true;
+  if (tool === "record_profile" && args.action === "play") return true;
   return tool === "computer" && (args.action === "type" || args.action === "key");
 }
 
@@ -3319,7 +3474,8 @@ function answerFromJournal(id, tool, args, seen) {
 // --- Updates ---
 // Firefox would reload the extension as soon as an update is downloaded,
 // even in the middle of a tool call. With this listener it waits, and the
-// update is applied when no tool call is running.
+// update is applied when no tool call is running, the user isn't recording a
+// profile, and none they play is under way.
 let updateWaiting = false;
 let toolCallsRunning = 0;
 
@@ -3328,11 +3484,13 @@ chrome.runtime.onUpdateAvailable.addListener(() => {
   reloadIfIdle();
 });
 
+const isBusy = () => toolCallsRunning > 0 || isRecording() || userPlaybacks.size > 0;
+
 function reloadIfIdle() {
-  if (!updateWaiting || toolCallsRunning > 0) return;
+  if (!updateWaiting || isBusy()) return;
   // A moment later, in case Claude goes on with its next call right away.
   setTimeout(() => {
-    if (toolCallsRunning === 0) chrome.runtime.reload();
+    if (!isBusy()) chrome.runtime.reload();
   }, 3000);
 }
 
@@ -3361,7 +3519,7 @@ async function runJavascript(tabId, text, deadline) {
   // namespace only exists once its optional permission is granted.
   if (chrome.userScripts?.execute) return runAsUserScript(tabId, code, deadline);
   return {
-    thrown: `${outcome.csp}. This site's security policy blocks eval(). To run scripts on sites like this, click the ${EXTENSION_NAME} toolbar button and allow "User scripts".`,
+    thrown: `${outcome.csp}. This site's security policy blocks eval(). To run scripts on sites like this, the user opens Setup from the ${EXTENSION_NAME} toolbar button and allows "User scripts".`,
   };
 }
 
@@ -3605,7 +3763,8 @@ async function moveTabsToClaudeNow(tabIds) {
 // Claude ("Move Tab Out of Claude's Group"). A tab that was moved into the
 // group goes back where it was, in whichever window that was; one Claude
 // opened itself goes to the window the user last used that isn't Claude's,
-// or a new one.
+// or a new one. tabs_release gives back a tab the user handed over the same
+// way, and then ends the sharing.
 // Kept in storage.local, so they survive the extension being reloaded or
 // updated (which clears storage.session), and cleared when Firefox starts,
 // since tab and window ids start over then. They only decide where a tab
@@ -3662,10 +3821,14 @@ async function userWindowFor(tab) {
 }
 
 // Tabs on their way out of Claude's group, shared already: in the group, a
-// shared tab otherwise counts as one the user dragged in.
+// shared tab otherwise counts as one the user dragged in. They're on their
+// way until they're at their place: put back between Claude's tabs, one
+// joins the group again for a moment.
 const movingOut = new Set();
 
-async function moveTabsToUser(tabIds) {
+// quietly: for Claude's own call. The user didn't ask to see the tab, so
+// neither the tab they look at nor the window in front changes.
+async function moveTabsToUser(tabIds, { quietly = false } = {}) {
   // Shared first, so the tab never looks uncontrolled while it leaves the group.
   for (const id of tabIds) {
     movingOut.add(id);
@@ -3673,10 +3836,20 @@ async function moveTabsToUser(tabIds) {
   }
   await saveSharedTabs();
   try {
-    await chrome.tabs.ungroup(tabIds);
+    await putTabsBack(tabIds, quietly);
   } finally {
-    for (const id of tabIds) movingOut.delete(id);
+    for (const id of tabIds) {
+      movingOut.delete(id);
+      ownTabs.delete(id); // (if it's still in the group, tabControl adds it again)
+    }
   }
+  // Dialogs there are answered for Claude only while it's working, as in
+  // any shared tab.
+  for (const id of tabIds) callPageHooks(id, { answerUntil: dialogDeadline(id, "shared"), report: false });
+}
+
+async function putTabsBack(tabIds, quietly) {
+  await chrome.tabs.ungroup(tabIds);
   let focusWindowId = null;
   for (const id of tabIds) {
     const tab = await chrome.tabs.get(id);
@@ -3687,7 +3860,7 @@ async function moveTabsToUser(tabIds) {
     if (stayHere) {
       await chrome.tabs.move(id, { index: origin.index });
     } else if (windowId === null) {
-      windowId = (await chrome.windows.create({ tabId: id })).id;
+      windowId = (await chrome.windows.create({ tabId: id, focused: !quietly })).id;
     } else {
       // Back at its old position when it returns home.
       const count = (await chrome.tabs.query({ windowId })).length;
@@ -3707,11 +3880,9 @@ async function moveTabsToUser(tabIds) {
     focusWindowId ??= windowId;
   }
   await saveTabOrigins();
+  if (quietly) return;
   await chrome.tabs.update(tabIds[0], { active: true });
   await chrome.windows.update(focusWindowId, { focused: true });
-  // Dialogs there are answered for Claude only while it's working, as in
-  // any shared tab.
-  for (const id of tabIds) callPageHooks(id, { answerUntil: dialogDeadline(id, "shared"), report: false });
 }
 
 // "Stop Sharing" on one of Claude's own tabs: it leaves the group and stays
@@ -3851,7 +4022,7 @@ chrome.menus.onClicked.addListener(async (info, tab) => {
 // Website access is in the install prompt (Firefox 127+), but users can revoke
 // it at any time. userScripts is optional-only in Firefox, so it can only be
 // granted from a click: on the setup page, which opens on install and from
-// the toolbar button.
+// the toolbar popup.
 
 const EXTENSION_NAME = "Claude MCP in Fayar kitsune";
 const SITE_ACCESS = { origins: ["<all_urls>"] };
@@ -3864,7 +4035,7 @@ async function withPermissionHelp(message) {
   if (await chrome.permissions.contains(SITE_ACCESS)) {
     return `${message}. This page can't be scripted: it's a Firefox page, addons.mozilla.org or an error page, or it was still loading. Navigate to a web page, or try again.`;
   }
-  return `${message}. Firefox hasn't given ${EXTENSION_NAME} access to websites: click its toolbar button and allow "Access to all websites".`;
+  return `${message}. Firefox hasn't given ${EXTENSION_NAME} access to websites: the user opens Setup from its toolbar button and allows "Access to all websites".`;
 }
 
 async function openSetupPage() {
@@ -3884,18 +4055,19 @@ async function updateBadge() {
   const hasSiteAccess = await chrome.permissions.contains(SITE_ACCESS);
   const mismatch = versionMismatch();
   let title = EXTENSION_NAME;
-  if (!hasSiteAccess) title = `${EXTENSION_NAME}: needs website access, click to set up`;
+  if (!hasSiteAccess) title = `${EXTENSION_NAME}: needs website access, open Setup`;
   else if (mismatch) title = `${EXTENSION_NAME}: Claude's MCP server is a different version, click for details`;
   await chrome.action.setBadgeBackgroundColor({ color: hasSiteAccess ? "#b25d00" : "#d70022" });
   await chrome.action.setBadgeText({ text: !hasSiteAccess || mismatch ? "!" : "" });
   await chrome.action.setTitle({ title });
 }
 
-chrome.action.onClicked.addListener(() => openSetupPage());
+// (The toolbar button opens the popup, popup.html, which links to Setup.)
 chrome.permissions.onAdded.addListener(updateBadge);
 chrome.permissions.onRemoved.addListener(updateBadge);
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  if (HEADLESS) return; // (no one to see it)
   // Always on first install, since userScripts can't be in the install
   // prompt; on updates only if website access is missing.
   if (reason === "install" || !(await chrome.permissions.contains(SITE_ACCESS))) {
@@ -3903,7 +4075,7 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   }
 });
 
-// The setup page shows whether Claude's MCP server is connected.
+// The setup page and the popup show whether Claude's MCP server is connected.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "getConnectionStatus") {
     sendResponse({
@@ -3977,7 +4149,7 @@ async function restoreState() {
   } catch {}
   try {
     const { [CONFIG_STORAGE_KEY]: stored } = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
-    configForAll = validSettings(stored);
+    configForAll = validSettings(HEADLESS ? HEADLESS.config : stored);
     const { [TAB_CONFIG_STORAGE_KEY]: tabs = [] } = await chrome.storage.session.get(TAB_CONFIG_STORAGE_KEY);
     for (const [id, own] of Array.isArray(tabs) ? tabs : []) {
       const valid = validSettings(own);

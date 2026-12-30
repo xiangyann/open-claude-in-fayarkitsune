@@ -4,7 +4,7 @@
 
 ## All tools
 
-The Claude in Chrome tools, plus some for tabs you share, page dialogs, debugging and settings:
+The Claude in Chrome tools, plus some for tabs you share, page dialogs, waiting, handing a step to you, recorded flows, headless browsing, debugging and settings:
 
 | Tool | Description |
 |------|-------------|
@@ -14,7 +14,7 @@ The Claude in Chrome tools, plus some for tabs you share, page dialogs, debuggin
 | `set_tab_focus` | Show you a tab: select it in its window, and with `focus_window`, bring that window to the front |
 | `tabs_request_access` | Ask you to share some of your own tabs (see [Claude's tabs and yours](tabs.md)) |
 | `tabs_request_handover` | Ask you to move shared tabs into Claude's window |
-| `tabs_release` | Give a shared tab back |
+| `tabs_release` | Give back a tab you shared or handed over; one you handed over returns to its place in your window |
 | `navigate` | Navigate to URL, back, forward. With `wait: "networkidle"`, it also waits until the page has stopped making requests (up to 15 s more) |
 | `computer` | Mouse, keyboard, screenshots (13 actions). See [Screenshots](#screenshots) |
 | `browser_batch` | Several tool calls in one round trip (see [Several calls in one](#several-calls-in-one)) |
@@ -26,10 +26,14 @@ The Claude in Chrome tools, plus some for tabs you share, page dialogs, debuggin
 | `file_upload` | Upload files from your computer to a file input, once you agree |
 | `javascript_tool` | Execute JS in page context (see [javascript_tool](#javascript_tool)) |
 | `handle_dialog` | Choose the answer to the page's next `confirm()` or `prompt()` (see [Page dialogs](#page-dialogs)) |
+| `wait_for` | Wait until a JavaScript check on the page returns something, or changes: a reply, a download, an element (see [Waiting for a page](#waiting-for-a-page)) |
+| `request_user_action` | Ask you to do a step yourself, such as a CAPTCHA, a password or a payment, and wait until you have (see [Steps you do yourself](#steps-you-do-yourself)) |
+| `record_profile` | List, play and save profiles: flows recorded once and played back in one call (see [Profiles](#profiles-recorded-flows)) |
 | `read_console_messages` | Console output, uncaught errors and promise rejections, filtered (see [Console messages](#console-messages)) |
 | `read_network_requests` | Network activity |
 | `resize_window` | Resize browser window |
 | `gif_creator` | Record what Claude does and export it as an animated GIF (see [Recording a GIF](#recording-a-gif)) |
+| `headless_browser` | Work in a second Firefox without a window, if you switched that on and agree (see [Headless browsing](#headless-browsing)) |
 | `debug` | What the extension did, step by step (see [Debug log](#debug-log)) |
 | `get_config`, `set_config` | Read and change the extension's settings (see [Settings](#settings-and-human-like-input)) |
 | `update_plan` | Notes Claude's plan (nothing is shown to you, and there's nothing to approve) |
@@ -92,7 +96,7 @@ Cookie strings, JSON Web Tokens, bearer tokens, and values stored under names li
 
 A real `alert()`, `confirm()` or `prompt()` pauses the page and doesn't show up in screenshots, so Claude would be stuck without knowing why. While Claude works in a tab, the extension answers them: alerts are acknowledged, and confirms and prompts are cancelled unless Claude chose otherwise with `handle_dialog` (for the page itself, not frames in it). Each one is reported to Claude.
 
-In Claude's own tabs this is always on. In a tab you shared, it applies while a tool is working there and for 15 seconds after; otherwise dialogs show up for you as usual. When Claude loses a tab (you stop sharing it, drag it out of the group, or rename the group), its dialogs go back to you right away. Frames inside the page are covered from Claude's next action after they load; a dialog from a frame added since then, or from a script that kept the browser's own `alert()` before the extension's hooks were in place, still shows up as usual.
+In Claude's own tabs this is always on, except while you record a profile there. In a tab you shared, it applies while a tool is working there and for 15 seconds after; otherwise dialogs show up for you as usual. That goes for `wait_for`, which only waits, and for a step Claude asked you to do (`request_user_action`), including the first 15 seconds on a page it leads to. When Claude loses a tab (you stop sharing it, drag it out of the group, or rename the group), its dialogs go back to you right away. Frames inside the page are covered from Claude's next action after they load; a dialog from a frame added since then, or from a script that kept the browser's own `alert()` before the extension's hooks were in place, still shows up as usual.
 
 ## Console messages
 
@@ -103,6 +107,60 @@ Console messages, uncaught errors and unhandled promise rejections are captured 
 `debug` reads a list of what the extension did: each tool call with its arguments and how long it took, which element each click, hover and scroll reached (and in which frame), how each screenshot was taken, pages that didn't answer, and tabs another add-on reopened. Claude can use it to check that an action did what it meant, or to see where time went.
 
 The list keeps the last 2,000 events, of which one call returns up to 1,000, and starts over when the extension restarts. Text Claude typed, form values, `javascript_tool` scripts and their results, answers to dialog prompts and uploaded files are left out.
+
+## Waiting for a page
+
+`wait_for` runs a JavaScript check again and again, once a second by default, until it returns something: anything but `undefined`, `null`, `false`, `0`, `""`, `[]` or `{}`. With `until: "changed"`, it waits until the check returns something else than the first time, and returns both. It's for a chat reply, a job finishing, an element appearing or the URL changing, in place of a loop of `javascript_tool` calls. The checks run from the extension, so a reload or a navigation doesn't end the wait, and a background tab's slowed timers don't slow it.
+
+It waits 120 s by default and 600 s at most (`timeout`), and says so when the time is up; Claude can call it again. A check that throws ends the wait, so checks are written to return nothing while there's nothing yet (`document.querySelector('#status')?.innerText`).
+
+## Steps you do yourself
+
+`request_user_action` is how Claude hands you a step it shouldn't or can't do: a CAPTCHA, a password or a one-time code, signing in, approving a payment, anything you should decide by your own hand. The tab comes to the front, the element is outlined, and Claude's message appears next to it with **Done** and **Can't**. You act with your own mouse and keyboard. The call ends when you press one of the buttons, click the outlined element (if Claude asked for that), the page moves on (a sign-in form sent), or after 300 s by default (600 s at most). Claude learns which, never what you typed. While it waits, the page's dialogs are yours to answer.
+
+## Profiles (recorded flows)
+
+A profile is a flow done once, kept, and played back in one go: signing in to a dashboard and opening a report, filling in the same form, going through the same settings. The toolbar button's popup records your own: **Record this tab**, do the task, then **Stop and save** with a name and a line on what it does. It keeps clicks and double-clicks (with Ctrl, Shift, Alt or Cmd held), right-clicks that open a menu of the page's own, what fields and text editors end up holding (also a name your password manager filled in), Enter and Escape, arrow keys and Space where they choose something, keyboard shortcuts the page takes, your OK or Cancel to the page's own questions with what was asked, going back and forward, and pages you open from the address bar or a bookmark, in that tab, up to 200 steps. Some things can't be recorded, and the popup says so when you save: what you do inside a frame of the page (an embedded form, say) or in a tab opened from this one, moving something with the mouse, typing where there's no text field (a PIN pad, say), and menus that only show while the mouse is over them. Passwords, one-time codes and card numbers you type aren't kept, as far as they can be recognized (by the field's type and name, or by what's typed), only that you typed one there: look through a profile's steps before you give its file to someone. Neither are a file you choose, a text you answer a question with, what you write in an editor that already held something, or a text of more than 10,000 characters: playing stops at such a step for you. The popup also plays, exports and deletes profiles; **Import…** opens the settings page, where you choose the file. Recording and playing work only in a tab Claude can use (its group, or one you shared): in any other tab, the popup offers **Share this tab** first, and **Stop sharing this tab** once it is shared. Stop sharing a tab and a recording there pauses, and a profile playing there stops.
+
+Each step finds its element again by what it is (its role and name, or its text, and where it was), not by a position, so a profile still works when the page moves things around a little. One of several alike (the Delete button of each row, an icon without a name) is looked for in the row with the same text; without that row, playing stops. A click on a canvas, a map or a calendar's day goes to the same place in it. A switch that's already as you left it isn't pressed again. Playing one waits up to 6 s for each element, and up to 10 s for the page to change where you waited for it, and stops at the first step it can't match, saying how far it got. It also stops where a step falls short: something on top got the click, a field holds another value than the one filled in, an editor already holds something, or the page asks another question than when you recorded it, numbers aside (it gets Cancel).
+
+Claude uses `record_profile`: `list` shows the profiles with what each does; `play` runs one by name in a tab, with `values` to fill in other values than the recorded ones (by the recorded value, or `Field: value` where several fields hold the same one; a name that matches nothing, or several, plays nothing); `save` keeps what Claude itself did in a tab in this conversation (since its last `navigate` there) as a profile of its own. A step that needs a password or a code stops a profile there, and Claude asks you for it (`request_user_action`). Claude can't change or delete profiles you recorded, and a profile Claude plays stops at a site you blocked.
+
+## Stopping Claude
+
+While Claude works in a tab, a bar at the bottom of the page says so, with a **Stop** button. Pressing it stops what's running in that tab (a wait, typing, a profile playing, a humanized drag, which goes back to where it started), and Claude is told you stopped it and to ask you before going on. Pressed just after a call, while the bar is still showing, it stops the next call in that tab instead, however much later that comes; closing the tab, giving it back and showing it to you still work. It also stops a profile you're playing yourself. Only your own click counts: neither the page nor Claude's clicks can press it.
+
+## Blocked sites
+
+Nothing is blocked by default. In the add-on's options (the toolbar popup → **Settings**, or `about:addons` → the add-on → Options), you can choose categories (banks and payments, investing and crypto, gambling, dating, adult: common sites of each kind) and list sites of your own, one per line, up to 10,000; each covers its subdomains. Names with other letters (`bücher.de`) work as the address bar shows them, and so do computers on your own network (`nas`). Claude can't navigate to them, and tools refuse to work in a tab that shows one, or a document that one made (a statement under a `blob:` address, say); it can still navigate that tab away, close it, give it back or show it to you. On another page that has a blocked site in a frame, Claude can't read that frame or click in it, and isn't told its dialogs, console messages or requests, though a screenshot of the page still shows it. A GIF recording leaves out frames of a blocked site's page. Claude is told the site is blocked and to tell you, not to find another way in. Only that page changes the list.
+
+## Headless browsing
+
+Claude can work in a second Firefox that has no window, for things you don't need to watch, such as reading many pages. It's separate from your own: it has none of your tabs, logins or add-ons. It's **off by default**. To switch it on, open the toolbar popup → **Settings** and tick **Let Claude use a headless Firefox**. Only that page has the switch; no tool does.
+
+With it on, Claude still asks before it starts one. The questions come in the Claude session, in the app's own prompt (or, in an app that can't show one, Claude asks you in the conversation):
+
+- **The first time, which profile it should have:** empty each time (no logins, nothing remembered), or one of its own that's kept (it remembers sites you sign in to there). Your answer is remembered; ask Claude to change it.
+- **Whether it may start:**
+
+| Answer | What it covers |
+|---|---|
+| This time only | Until that headless Firefox closes |
+| This session | Until that Claude session ends. Other sessions ask for themselves |
+| Always allow | Every session, until you switch the feature off |
+| Let the Claude app's permissions decide | This question isn't asked again, and the app's own permission settings for the `headless_browser` tool apply. The extension can't see those: **if the app is set to skip its permission questions, nobody asks you** |
+| Don't allow | It isn't started. No answer counts as this too |
+
+Switching the feature off closes any headless Firefox that's running and forgets "Always allow" and "Let the Claude app's permissions decide".
+
+- **How Claude uses it:** `headless_browser` with `run` takes a list of tool calls, like `browser_batch`, so you can see in the session which calls are headless. All other tools stay in your Firefox. Steps that need you (`request_user_action`, sharing tabs) and recorded profiles aren't available there.
+- **Signing in:** Claude doesn't type your passwords. With the kept profile, ask Claude to let you sign in: an ordinary Firefox window with that profile opens, without the extension, and you sign in and close it.
+- **What carries over:** the sites you blocked, your settings such as `humanize`, and the **User scripts** permission if you gave it. Pages there are refused your location, camera, microphone and notifications.
+- **When it closes:** when Claude closes it, when its session ends, or after 30 minutes without use. One session can use the kept profile at a time.
+- **Where things are:** downloads go to `~/.config/open-claude-in-fayarkitsune/headless/downloads/`, and the kept profile is in `headless/profile/` beside it. Delete that folder to forget its logins. With a snap Firefox, as on Ubuntu, both are in `~/snap/firefox/common/open-claude-in-fayarkitsune/headless/` instead: a snap can't read hidden folders.
+- **Which Firefox:** the installed one. If it isn't found, put the full path of its program in `~/.config/open-claude-in-fayarkitsune/config.json` as `"firefox"`.
+
+Sites can tell that this Firefox is automated (`navigator.webdriver` is true), and some refuse it or show a CAPTCHA. Such a page is better opened in your own Firefox.
 
 ## Settings and human-like input
 

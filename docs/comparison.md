@@ -6,10 +6,10 @@
 
 | | Claude in Chrome (official) | Claude MCP in Fayar kitsune |
 |---|---|---|
-| **Domain blocklist** | 58 blocked domains across 11 categories | No blocklist. Navigate anywhere. |
+| **Domain blocklist** | 58 blocked domains across 11 categories | None built in: navigate anywhere. You can block sites yourself, by category or one by one (off by default) |
 | **Browser** | Chrome and Edge only | Firefox |
 | **Source code** | Closed source | Open source (MIT) |
-| **Tools** | Its MCP tools | Most of the same (saved shortcuts and switching browsers aren't available), plus: showing you a tab, sharing your own tabs, handing them over and back, answering page dialogs, a log of what the extension did, and settings such as human-like input |
+| **Tools** | Its MCP tools | Most of the same (saved shortcuts and switching browsers aren't available), plus: showing you a tab, sharing your own tabs, handing them over and back, answering page dialogs, waiting for a page, handing a step to you (a CAPTCHA, a password), flows you record and play back, a headless Firefox if you allow it, a log of what the extension did, and settings such as human-like input |
 | **Automation method** | Chrome DevTools Protocol (CDP) | Firefox WebExtension APIs |
 
 ### Blocked domains in the official extension
@@ -40,7 +40,7 @@ This project started as a fork of [beto621/open-claude-in-firefox](https://githu
 | **Releases** | Installed from the source folder, or an `.xpi` where one is provided | Signed releases that Firefox updates by itself |
 | **Claude's tabs** | A separate MCP window | A **Claude** tab group, in a window of its own; tabs Claude's pages open join it |
 | **Your own tabs** | Only tabs in the MCP window | Share the tabs you choose, take them back, or hand them over to Claude's window; the rest stay off limits |
-| **Tools** | 18, five of them placeholders (`upload_image`, `gif_creator`, the two shortcut tools, `switch_browser`) | 27: also several calls in one (`browser_batch`), closing and showing tabs, sharing and handover, page dialogs, uploading files you approve, a debug log and settings. `upload_image` and `gif_creator` work; `switch_browser` is still a placeholder, and the shortcut tools are gone |
+| **Tools** | 18, five of them placeholders (`upload_image`, `gif_creator`, the two shortcut tools, `switch_browser`) | 31: also several calls in one (`browser_batch`), closing and showing tabs, sharing and handover, page dialogs, uploading files you approve, waiting for a page (`wait_for`), handing a step to you (`request_user_action`), recorded flows (`record_profile`), headless browsing you allow (`headless_browser`), a debug log and settings. `upload_image` and `gif_creator` work; `switch_browser` is still a placeholder, and the shortcut tools are gone |
 | **Screenshots** | Switch to the tab first | Background tabs without switching, sized so click coordinates match on HiDPI screens and zoomed pages |
 | **Firefox** | 109 or later | 153 or later |
 

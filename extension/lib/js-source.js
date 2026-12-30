@@ -18,7 +18,7 @@ const LAST_STATEMENT_WINDOW = 4000;
 const MAX_CANDIDATES = 60;
 
 // Offsets where the last statement could begin, earliest first: the start of
-// a line, or after a semicolon, outside any brackets. Comments, strings,
+// a line, or after a semicolon or a block's `}`, outside any brackets. Comments, strings,
 // template literals and regular expressions are skipped: a `;` in a comment
 // isn't a statement boundary, and starting a candidate there would turn
 // commented-out code into code that runs. `end` is where the code ends, before
@@ -44,7 +44,8 @@ function awaitsAtTopLevel(code) {
 
 // A small scanner, enough to tell code from comments, strings, template
 // literals and regular expressions. boundaries: the offsets just after each
-// newline or semicolon that sits in code outside any (), [] or {}. end: just
+// newline or semicolon that sits in code outside any (), [] or {}, and after a
+// `}` there that a new statement follows on the same line. end: just
 // after the last character of code. bareAwait: see awaitsAtTopLevel. A `/`
 // starts a regular expression unless it follows something a value ends
 // with (an identifier, a number, `)` or `]`); keywords like `return` are
@@ -210,6 +211,15 @@ function scanCode(code) {
             openDos--;
             closedHeader = false;
           }
+        }
+        // `while (…) { … } out`: a word, a string or a `!` right after a `}`
+        // starts a statement, unless the word goes on with the one before.
+        // (Not `(`, `[`, a template or an operator: those may belong to an
+        // object or a function that ends here.)
+        if (ch === "}" && closers.length === 0 &&
+            /^[ \t]*(?:["'!~]|(?!(?:else|catch|finally|while|in|instanceof|of|from|as)(?![\w$]))[\w$])/.test(code.slice(i + 1, i + 200)) &&
+            !/^[ \t]*!=/.test(code.slice(i + 1, i + 200))) {
+          out.push(i + 1);
         }
       }
     } else if (ch === ";" && closers.length === 0) {

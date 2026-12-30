@@ -24,7 +24,10 @@ function installPageHooks(settings) {
   let hooks = window[STATE];
 
   if (!hooks) {
-    hooks = { logs: [], dialogs: [], droppedDialogs: 0, answerUntil: 0, nextAnswer: null, recording: true };
+    // nextAnswer: one answer, or a list of them (a profile's, each for the
+    // question it was given to: see profiles.js). tellAnswers: the user's own
+    // answers are told to content.js, which is recording a profile.
+    hooks = { logs: [], dialogs: [], droppedDialogs: 0, answerUntil: 0, nextAnswer: null, recording: true, tellAnswers: false };
     Object.defineProperty(window, STATE, { value: hooks });
 
     // A page back from the back/forward cache: it may have been left there
@@ -35,6 +38,7 @@ function installPageHooks(settings) {
       hooks.answerUntil = 0;
       hooks.nextAnswer = null;
       hooks.recording = false;
+      hooks.tellAnswers = false;
     });
 
     const MAX_LOGS = 1000;
@@ -135,7 +139,8 @@ function installPageHooks(settings) {
     const native = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
     const handle = (type, message, defaultText) => {
       if (!hooks.recording) return { native: true };
-      const note = { type, message: String(message ?? "").slice(0, 500) };
+      // (An empty frame's page is that of the site that made it.)
+      const note = { type, message: String(message ?? "").slice(0, 500), url: location.protocol === "about:" ? window.origin : location.href };
       if (hooks.dialogs.length < MAX_DIALOGS) hooks.dialogs.push(note);
       else hooks.droppedDialogs++;
       if (Date.now() > hooks.answerUntil) {
@@ -147,8 +152,16 @@ function installPageHooks(settings) {
         note.answer = "OK";
         return { value: undefined };
       }
-      const chosen = hooks.nextAnswer;
-      hooks.nextAnswer = null;
+      const list = Array.isArray(hooks.nextAnswer);
+      let chosen = hooks.nextAnswer;
+      if (!list) hooks.nextAnswer = null;
+      // Another question than the next one in the list (its numbers aside)
+      // gets Cancel, and it's said (unasked).
+      else {
+        const same = (question) => String(question ?? "").slice(0, 200).replace(/\d+/g, "0").replace(/\s+/g, " ").trim();
+        chosen = hooks.nextAnswer[0]?.question != null && same(hooks.nextAnswer[0].question) === same(message) ? hooks.nextAnswer.shift() : null;
+        if (!chosen) note.unasked = true;
+      }
       const accept = chosen ? chosen.accept : false;
       if (type === "confirm") {
         note.answer = accept ? "OK" : "Cancel";
@@ -160,17 +173,26 @@ function installPageHooks(settings) {
       note.answer = !accept ? "Cancel" : chosen.promptText != null ? "OK with your text" : "OK with its default text";
       return { value: text };
     };
+    const tell = (answer, question) => {
+      if (hooks.tellAnswers) document.dispatchEvent(new CustomEvent("claude-mcp-answer", { detail: `${answer}:${String(question ?? "").slice(0, 200)}` }));
+    };
     window.alert = function alert(message) {
       const r = handle("alert", message);
       return r.native ? native.alert.apply(window, arguments) : r.value;
     };
     window.confirm = function confirm(message) {
       const r = handle("confirm", message);
-      return r.native ? native.confirm.apply(window, arguments) : r.value;
+      if (!r.native) return r.value;
+      const accepted = native.confirm.apply(window, arguments);
+      tell(accepted ? "ok" : "cancel", message);
+      return accepted;
     };
     window.prompt = function prompt(message, defaultText) {
       const r = handle("prompt", message, defaultText);
-      return r.native ? native.prompt.apply(window, arguments) : r.value;
+      if (!r.native) return r.value;
+      const text = native.prompt.apply(window, arguments);
+      tell(text === null ? "cancel" : text === String(defaultText ?? "") ? "ok" : "text", message);
+      return text;
     };
   }
 
@@ -178,6 +200,7 @@ function installPageHooks(settings) {
     if (typeof settings.answerUntil === "number") hooks.answerUntil = settings.answerUntil;
     if ("nextAnswer" in settings) hooks.nextAnswer = settings.nextAnswer;
     if (typeof settings.recording === "boolean") hooks.recording = settings.recording;
+    if (typeof settings.tellAnswers === "boolean") hooks.tellAnswers = settings.tellAnswers;
     if (settings.forget) {
       hooks.logs.length = 0;
       hooks.dialogs.length = 0;
@@ -196,5 +219,5 @@ function installPageHooks(settings) {
   if (settings && settings.report === false) return {};
   const dropped = hooks.droppedDialogs;
   hooks.droppedDialogs = 0;
-  return { dialogs: hooks.dialogs.splice(0), dropped };
+  return { dialogs: hooks.dialogs.splice(0), dropped, waiting: Array.isArray(hooks.nextAnswer) ? hooks.nextAnswer.length : 0 };
 }

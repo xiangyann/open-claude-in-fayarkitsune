@@ -78,18 +78,24 @@ Execute these steps in order:
 45. Call `get_page_text` on TAB_1 with `scroll: true`. (Expected: the text, and how many screens it scrolled through.)
 46. Call `switch_browser`. (Expected: an error saying it isn't available.)
 
+## Waiting, the user's turn, profiles, headless
+47. Call `wait_for` on TAB_2 with text `"document.querySelector('input[type=file]')?.files.length"` and `timeout: 10`. (Expected: `1` or more, from the upload in step 41.)
+48. Call `request_user_action` on TAB_2 with message `"Integration test: press Done or Can't"` and `timeout: 60`. The user answers on the page; any answer counts, and so does none.
+49. Call `record_profile` with action `"list"`. (Expected: the user's saved profiles, or that there are none.)
+50. Call `headless_browser` with action `"status"`. (Expected: whether it's switched on. If it isn't, that's all for this step.) If it's on, call it with action `"start"` (the user answers the prompt), then `"run"` with `actions` that navigate its tab to `https://example.com` and take a screenshot, then `"close"`.
+
 ## Plan
-47. Call `update_plan` with domains `["reddit.com", "news.ycombinator.com", "example.com"]` and approach `["Testing browser automation", "Validating all tools", "Checking parity with Claude in Chrome"]`.
+51. Call `update_plan` with domains `["reddit.com", "news.ycombinator.com", "example.com"]` and approach `["Testing browser automation", "Validating all tools", "Checking parity with Claude in Chrome"]`.
 
 ## Shared tabs + closing
-48. Call `tabs_request_access` with reason `"Integration test: share any tab, or choose Don't share"`. The user answers in Firefox; any answer counts.
-49. If a tab was shared, call `tabs_request_handover` on it (the user answers in the app's prompt, or you ask them in the conversation if the result says so). Otherwise call `tabs_request_handover` on TAB_2 (expected: an error that it isn't shared).
-50. Call `tabs_release` once: on a tab that's still shared if there is one, otherwise on TAB_2 (expected: a message that it's one of Claude's own tabs).
-51. Call `tabs_close_mcp` with `tabIds` `[TAB_1, TAB_2]`. (Expected: both tabs close.)
+52. Call `tabs_request_access` with reason `"Integration test: share any tab, or choose Don't share"`. The user answers in Firefox; any answer counts.
+53. If a tab was shared, call `tabs_request_handover` on it (the user answers in the app's prompt, or you ask them in the conversation if the result says so). Otherwise call `tabs_request_handover` on TAB_2 (expected: an error that it isn't shared).
+54. Call `tabs_release` on every tab the user shared or handed over (expected for one handed over: it's back at its place in the user's window). If there is none, call it on TAB_2 (expected: a message that it's one of Claude's own tabs).
+55. Call `tabs_close_mcp` with `tabIds` `[TAB_1, TAB_2]`. (Expected: both tabs close.)
 
 ## Validation
 
-Now produce a final report. List every one of the 27 tools below and whether you successfully called it during this test. Use this exact format:
+Now produce a final report. List every one of the 31 tools below and whether you successfully called it during this test. Use this exact format:
 
 ```
 INTEGRATION TEST RESULTS
@@ -121,6 +127,10 @@ INTEGRATION TEST RESULTS
 25. debug                    : [PASS/FAIL] — step(s) used
 26. get_config               : [PASS/FAIL] — step(s) used
 27. set_config               : [PASS/FAIL] — step(s) used
+28. wait_for                 : [PASS/FAIL] — step(s) used
+29. request_user_action      : [PASS/FAIL] — step(s) used
+30. record_profile           : [PASS/FAIL] — step(s) used
+31. headless_browser         : [PASS/FAIL] — step(s) used
 
 Computer actions exercised:
 - screenshot: [PASS/FAIL]
@@ -137,7 +147,7 @@ Computer actions exercised:
 - left_click_drag: [PASS/FAIL]
 - zoom: [PASS/FAIL]
 
-OVERALL: [PASS if all 27 tools called / FAIL if any missed]
+OVERALL: [PASS if all 31 tools called / FAIL if any missed]
 ```
 
 Mark a tool as PASS only if you actually called it and received a response (for the tools not available in Firefox, the error saying so counts). Mark it as FAIL if you skipped it or encountered an error that prevented the call.

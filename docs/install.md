@@ -71,7 +71,7 @@ On Windows PowerShell, use `"$PWD\mcp-server.js"` for the path.
 
 ## Permissions
 
-However you installed the extension, a setup page opens with its permissions. You can reopen it any time from the toolbar button, which shows a red **!** while website access is missing:
+However you installed the extension, a setup page opens with its permissions. You can reopen it any time from the toolbar button (**Setup** in its popup), which shows a red **!** while website access is missing:
 
 - **Access to all websites** (required): read pages, take screenshots, click and type. It's in Firefox's install prompt, but you can revoke it later.
 - **User scripts** (optional): lets `javascript_tool` run on sites whose Content Security Policy blocks `eval()`, such as reddit.com. Firefox only allows this permission to be granted from a click, so it can't be part of the install prompt.

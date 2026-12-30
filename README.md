@@ -11,13 +11,13 @@
 
 ---
 
-Lets Claude Code and Claude Desktop drive Firefox: open tabs, read pages, click, type, take screenshots, with the same MCP tools as [Claude in Chrome](https://code.claude.com/docs/en/chrome) and no domain blocklist. It's a Firefox port of [open-claude-in-chrome](https://github.com/noemica-io/open-claude-in-chrome), forked from [beto621/open-claude-in-firefox](https://github.com/beto621/open-claude-in-firefox).
+Lets Claude Code and Claude Desktop drive Firefox: open tabs, read pages, click, type, take screenshots, with the same MCP tools as [Claude in Chrome](https://code.claude.com/docs/en/chrome) and no built-in domain blocklist. It's a Firefox port of [open-claude-in-chrome](https://github.com/noemica-io/open-claude-in-chrome), forked from [beto621/open-claude-in-firefox](https://github.com/beto621/open-claude-in-firefox).
 
 | | Claude in Chrome (official) | Claude MCP in Fayar kitsune |
 |---|---|---|
-| **Domain blocklist** | 58 blocked domains (banking, crypto, Reddit, news, …) | None |
+| **Domain blocklist** | 58 blocked domains (banking, crypto, Reddit, news, …) | None built in; you can block sites yourself |
 | **Browser** | Chrome and Edge | Firefox |
-| **Tools** | Its MCP tools | The same 27 (saved shortcuts and switching browsers aren't available), plus tools for your own tabs, page dialogs, debugging and settings |
+| **Tools** | Its MCP tools | The same (saved shortcuts and switching browsers aren't available), plus tools for your own tabs, page dialogs, waiting for a page, handing a step to you, recorded flows, headless browsing, debugging and settings: 31 in all |
 | **Automation** | Chrome DevTools Protocol | Firefox WebExtension APIs |
 
 More in [How it compares](docs/comparison.md), including what changed since the original Open Claude in Firefox.
@@ -51,6 +51,9 @@ Installing from source, permissions and upgrading: [Installation](docs/install.m
 | **Pages** | `navigate`, `read_page`, `get_page_text`, `find`, `javascript_tool`, `read_console_messages`, `read_network_requests` |
 | **Input** | `computer` (mouse, keyboard, screenshots), `form_input`, `handle_dialog`, `resize_window` |
 | **Files** | `upload_image`, `file_upload` (after you agree) |
+| **Waiting** | `wait_for` (until the page shows something), `request_user_action` (you do a step, such as a CAPTCHA or a password) |
+| **Recorded flows** | `record_profile` (play a flow you recorded, or save one Claude did) |
+| **Headless** | `headless_browser` (a second Firefox without a window; off until you switch it on, and it asks first) |
 | **More** | `browser_batch` (several calls in one), `gif_creator` (record a GIF), `debug`, `get_config`, `set_config`, `update_plan` |
 
 `switch_browser` isn't available in Firefox, and says so. What each tool does, and its options: [Tools](docs/tools.md).
@@ -62,6 +65,8 @@ Claude works in its own tab group, named **Claude**, in a window of its own. It 
 - **Web pages can't drive it:** the server only accepts the extension's connection.
 - **Your other tabs are off limits:** only Claude's tab group and tabs you share can be used, and only you can share a tab.
 - **Uploads of your files need your yes,** in Claude's own prompt.
+- **Stop it any time:** the **Stop** button on the bar Claude shows in a tab stops what it's doing there.
+- **Block sites you want kept out of reach:** banks, investing, gambling and the like, or your own list, in the add-on's options. Off by default.
 - **Don't use it on a computer you share with other users:** any program on the machine can reach the local port, and there's no password.
 
 Details: [Security](docs/security.md).

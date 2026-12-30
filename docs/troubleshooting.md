@@ -36,7 +36,7 @@ The default port is 18765. To change it:
    ```json
    { "port": 19000 }
    ```
-2. Change `SERVER_URL` in `extension/background.js` to match, and reload (or re-sign) the extension.
+2. Change `SERVER_URL` in `extension/lib/server.js` to match, and reload (or re-sign) the extension.
 3. Restart Claude.
 
 ## Quick reset
