@@ -26,7 +26,7 @@ import path from "node:path";
 import os from "node:os";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
-import { findFirefox, HEADLESS_DOWNLOADS, keptProfileInUse, openToSignIn, startHeadless } from "./headless.js";
+import { findFirefox, keptProfileInUse, openToSignIn, startHeadless } from "./headless.js";
 
 const DEFAULT_PORT = 18765;
 // One version for the server, from package.json (bundled in the .mcpb). The
@@ -1473,7 +1473,7 @@ async function prepareHeadless(args, signal) {
   if (now) browser.blockSites(now.blockedSites);
   const tabs = await inHeadless.run(browser, () => callTool("tabs_context_mcp", { createIfEmpty: true }, { signal }));
   return textResult(
-    `The headless Firefox is running, with ${profileText(browser.kept)}. Work in it with action "run"; every other tool still works in the user's Firefox. Tab IDs there are its own: the same number is another tab in the user's Firefox. Downloads go to ${HEADLESS_DOWNLOADS}. Close it with action "close" when you're done.\n\n${tabs.content?.[0]?.text ?? ""}`
+    `The headless Firefox is running, with ${profileText(browser.kept)}. Work in it with action "run"; every other tool still works in the user's Firefox. Tab IDs there are its own: the same number is another tab in the user's Firefox. Downloads go to ${browser.downloads}. Close it with action "close" when you're done.\n\n${tabs.content?.[0]?.text ?? ""}`
   );
 }
 
@@ -1843,13 +1843,13 @@ server.tool(
 // Flows recorded once and played back.
 server.tool(
   "record_profile",
-  "Profiles are flows done once in this browser and played back later in one call. The user records their own with the extension's toolbar button (Record, then Stop and save); you can save one from what you just did. list: the saved profiles, with what each does, the page it starts at and the values it fills in. play: runs one by name in a tab, finding each element again by its role and name (waiting up to 6 s for it), so it works on the page as it is now; it stops at the first step it can't match and says how far it got, so you can do the rest by hand. A step where the user typed a password or a code stops it: profiles don't keep those (ask the user with request_user_action). values replaces values it fills in: {\"recorded value\": \"value to use\"}. save: keeps the clicks, typing, keys and form values you did in a tab in this conversation, from your last navigate there, as a profile under name and description (one of yours with that name is replaced). Play a profile when one's description matches what the user wants; save one after a flow the user is likely to want again, or when they ask.",
+  "Profiles are flows done once in this browser and played back later in one call. The user records their own with the extension's toolbar button (Record, then Stop and save); you can save one from what you just did. list: the saved profiles, with what each does, the page it starts at and the values it fills in, each with its field. play: runs one by name in a tab, finding each element again by its role and name (waiting up to 6 s for it), so it works on the page as it is now; it stops at the first step it can't match, or that fell short (something else got the click, a field didn't take its value, the page asked something other than when it was recorded), and says how far it got, so you can do the rest by hand. A step where the user typed a password or a code, or chose a file, stops it: profiles don't keep those (ask the user with request_user_action). values replaces values it fills in: {\"recorded value, as list shows it\": \"value to use\"}, or {\"Field: recorded value\": \"value to use\"} where several fields hold the same one; if one matches nothing, or several, nothing is played and the answer has the right names. save: keeps the clicks, typing, keys and form values you did in a tab in this conversation, from your last navigate there, as a profile under name and description (one of yours with that name is replaced); what you did inside a frame, and drags, aren't kept, and the answer says so. Play a profile when one's description matches what the user wants; save one after a flow the user is likely to want again, or when they ask.",
   {
     action: z.enum(["list", "play", "save"]).describe("list, play or save."),
     name: z.string().optional().describe("The profile's name (play, save)."),
     tabId: z.number().optional().describe("The tab to play it in, or whose actions to save (play, save)."),
     description: z.string().optional().describe("What the profile does, in a sentence (save)."),
-    values: z.record(z.string(), z.string()).optional().describe("Values to fill in instead of the recorded ones, by the recorded value (play)."),
+    values: z.record(z.string(), z.string()).optional().describe("Values to fill in instead of the recorded ones, by the recorded value, or \"Field: recorded value\" (play)."),
   },
   async (args, extra) => callTool("record_profile", args, extra)
 );

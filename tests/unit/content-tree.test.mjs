@@ -9,7 +9,7 @@ import { content, context, run } from "../lib/extension.mjs";
 const HOOK = `
 globalThis.__t = {
   getRole, getAccessibleName, isInteractive, isVisible, generateAccessibilityTree, findElements, setFormValue,
-  getOrAssignRef, resolveRef, textScroller, getPageTextScrolling, pageTextSource,
+  getOrAssignRef, resolveRef, textScroller, getPageTextScrolling, pageTextSource, isSensitiveField,
 };
 })();
 `;
@@ -152,6 +152,7 @@ function world(body, { frameId = 0, title = "T", inner = [1000, 800], htmlProps 
   currentDoc = doc;
   const ctx = context({
     WeakRef,
+    MutationObserver: class { observe() {} },
     location: { href: "https://example.com/page" },
     chrome: { runtime: { getFrameId: () => frameId, onMessage: { addListener() {} }, sendMessage: async () => {} } },
     getComputedStyle: (el) => (el.shown() ? el.style_ : { ...el.style_, display: "none" }),
@@ -173,6 +174,27 @@ function world(body, { frameId = 0, title = "T", inner = [1000, 800], htmlProps 
   return { ctx, t: ctx.__t, doc, html };
 }
 const thrown = (fn) => { try { fn(); return null; } catch (e) { return e; } };
+
+// ---------------------------------------------------------------- isSensitiveField
+{
+  const { t } = world(E("body"));
+  const field = (attrs) => Object.assign(new FakeInput(attrs), { matches: () => true, name: attrs.name });
+  const secret = ["user_password", "loginPassword", "userpassword", "password2", "otp_code", "OTPCode", "cvv2", "pin_code", "PIN", "one-time-code", "securityCode", "card_number", "cardNumber", "ssn", "passwd"];
+  const missed = secret.filter((name) => !t.isSensitiveField(field({ type: "text", name })) || !t.isSensitiveField(field({ type: "text", id: name })));
+  check("isSensitiveField: by name or id, however the words are joined", missed.length === 0, missed.join());
+  const plain = ["name", "city", "compass", "shipping", "opinion", "spinner", "passenger", "discountCode", "address2", "q"];
+  const wrong = plain.filter((name) => t.isSensitiveField(field({ type: "text", name })));
+  check("isSensitiveField: not other words those are part of", wrong.length === 0, wrong.join());
+  const codes = ["otc", "code", "Code", "Enter Code", "totp", "mfaToken", "2fa", "verificationCode", "login_code", "ccnumber", "cc-num", "card_no", "contraseña", "Mot de passe", "Passwort", "Código de verificación", "密碼", "验证码", "パスワード", "인증번호", "Пароль", "Hasło"];
+  const open = codes.filter((name) => !t.isSensitiveField(field({ type: "text", name, placeholder: name })));
+  check("isSensitiveField: codes and card numbers by their usual names, and in other languages", open.length === 0, open.join());
+  const others = ["postalCode", "zip_code", "countryCode", "promo code", "couponCode", "languageCode", "code_language", "Keyboard", "discard", "postcard", "barcode"];
+  const shut = others.filter((name) => t.isSensitiveField(field({ type: "text", name, placeholder: name })));
+  check("isSensitiveField: not other codes", shut.length === 0, shut.join());
+  const holding = (value, name = "ref") => t.isSensitiveField(Object.assign(field({ type: "text", name }), { value }));
+  check("isSensitiveField: a card's number, wherever it's typed; not any long number", holding("4111 1111 1111 1111") && holding("5500-0000-0000-0004") && !holding("4111 1111 1111 1112") && !holding("1234567890"));
+  check("isSensitiveField: a checkbox isn't", !t.isSensitiveField(field({ type: "checkbox", name: "one-time" })));
+}
 
 // ---------------------------------------------------------------- getRole / isInteractive
 {

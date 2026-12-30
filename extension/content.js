@@ -607,7 +607,7 @@
   };
 
   // Sets a form field and checks it took the value; anything else is an error.
-  function setFormValue(refId, value) {
+  function setFormValue(refId, value, playing = false) {
     const el = resolveRef(refId);
     if (!el || !el.isConnected) return { error: `Element ${refId} is no longer on the page. Use read_page or find again.` };
 
@@ -622,7 +622,13 @@
 
     if (field && target.matches(":disabled")) return { error: `This <${tag}> is disabled.` };
 
-    if (tag === "select") {
+    if (tag === "select" && Array.isArray(value)) {
+      // (A profile's: all the choices of a list that takes several.)
+      const options = Array.from(target.options);
+      const missing = value.find((v) => !options.some((o) => o.value === v && !o.disabled));
+      if (missing !== undefined || !target.multiple) return { error: `This <select> can't have ${missing === undefined ? "several options" : `option "${missing}"`} chosen, and it was left as it was.` };
+      for (const o of options) o.selected = value.includes(o.value);
+    } else if (tag === "select") {
       const options = Array.from(target.options);
       const opt = options.find((o) => o.value === wanted) || options.find((o) => o.textContent.trim() === wanted);
       if (!opt) {
@@ -653,6 +659,7 @@
         return { error: `This ${type} field didn't accept "${wanted}"${format ? ` (it takes ${format})` : ""}, and it was left as it was.` };
       }
     } else if (target.isContentEditable) {
+      if (playing) return fillEditor(target, wanted);
       target.textContent = wanted;
     } else {
       return { error: `<${tag}> isn't a form field, and has none inside: click it and use type, if it takes text.` };
@@ -672,6 +679,36 @@
       return { success: true, value: target.value, ...(target.value !== asked ? { adjusted: true } : {}) };
     }
     return { success: true, value: target.textContent };
+  }
+
+  // What an editor holds, a line for each paragraph (innerText puts an empty
+  // one between them).
+  function editorText(el) {
+    const textOf = (node) => (node.innerText ?? node.textContent ?? "").replace(/\u00a0/g, " ").replace(/[\u200b\ufeff]/g, "").replace(/\n$/, "");
+    const nodes = [...el.childNodes].filter((node) => node.nodeType === 1 || (node.nodeType === 3 && node.data.trim()));
+    const paragraphs = nodes.length > 0 && nodes.every((node) => /^(?:p|div|h[1-6]|ul|ol|pre|blockquote)$/.test(node.localName));
+    return paragraphs ? nodes.map(textOf).join("\n") : textOf(el);
+  }
+
+  // (Some editors keep their placeholder in it, as text.)
+  function isEmptyEditor(el) {
+    if (el.querySelector("img:not(.ProseMirror-separator), video, audio, table, hr, iframe, input, canvas, object")) return false;
+    return !editorText(el).replace(el.querySelector("[data-slate-placeholder]")?.innerText ?? "", "").trim();
+  }
+
+  // A profile's text goes into an editor as if typed, with its lines, and only
+  // where there's none: whatever the user has in there stays as it is.
+  function fillEditor(el, text) {
+    if (!isEmptyEditor(el)) return { error: "the editor already holds something, which this step's text would replace" };
+    el.focus({ preventScroll: true });
+    caretInto(el);
+    text.split("\n").forEach((line, i) => {
+      if (i) document.execCommand("insertParagraph");
+      if (line) document.execCommand("insertText", false, line);
+    });
+    const value = editorText(el);
+    const words = (string) => string.replace(/\s+/g, " ").trim();
+    return { success: true, value, ...(words(value) !== words(text) ? { adjusted: true } : {}) };
   }
 
   // --- Where to click an element given by ref ---
@@ -759,6 +796,18 @@
     return frames;
   }
 
+  // The site of `hosts` this frame shows, or null. (Its own address may say
+  // nothing, as with about:srcdoc: then its origin does.)
+  function blockedHere(hosts) {
+    try {
+      const { hostname } = new URL(/^https?:$/.test(location.protocol) ? location.href : self.origin);
+      const host = hostname.toLowerCase().replace(/\.$/, "");
+      return hosts.find((site) => host === site || host.endsWith(`.${site}`)) || null;
+    } catch {
+      return null;
+    }
+  }
+
   function describeElement(el) {
     if (!el) return "nothing";
     const selector = el.tagName.toLowerCase() + (el.id ? `#${el.id}` : "") +
@@ -773,9 +822,11 @@
   // re-measured afterwards. If something else is on top at every point tried,
   // the center is returned with what covers it: that's what a real click
   // there would hit.
-  function locateRef(refId) {
+  // spot: where in the element (a profile's: see spotIn), not just anywhere.
+  function locateRef(refId, spot) {
     const el = resolveRef(refId);
     if (!el || !el.isConnected) return { error: `Element ${refId} is no longer on the page. Use read_page or find again.` };
+    if (spot) return locateSpot(el, spot);
 
     let rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return { error: `Element ${refId} has no size (it's hidden or empty).` };
@@ -816,6 +867,30 @@
     }
     const center = points[0];
     return { ...center, scrolled, coveredBy: describeElement(elementAtPoint(center.x, center.y)) };
+  }
+
+  // The point at a spot of an element, scrolled into view. An error if
+  // something else is there now: the click was meant for the element itself.
+  function locateSpot(el, [across, down]) {
+    const point = () => {
+      const r = el.getBoundingClientRect();
+      return { x: Math.min(Math.round(r.left + r.width * across), Math.ceil(r.right) - 1), y: Math.min(Math.round(r.top + r.height * down), Math.ceil(r.bottom) - 1) };
+    };
+    for (let box = parentOf(el); box; box = parentOf(box)) {
+      const page = box === document.scrollingElement;
+      if (!page && !/auto|scroll|hidden/.test(getComputedStyle(box).overflow)) continue;
+      const r = page ? new DOMRect(0, 0, window.innerWidth, window.innerHeight) : box.getBoundingClientRect();
+      const { x, y } = point();
+      box.scrollBy({
+        left: x < r.left || x >= r.right ? x - r.left - r.width / 2 : 0,
+        top: y < r.top || y >= r.bottom ? y - r.top - r.height / 2 : 0,
+        behavior: "instant",
+      });
+    }
+    const { x, y } = point();
+    const hit = elementAtPoint(x, y);
+    if (!hit || !isWithin(hit, el) || anchorElement(hit) !== anchorElement(el)) return { error: `where it was clicked, there's ${describeElement(hit)} now` };
+    return { x, y, scrolled: false };
   }
 
   // --- Helper for synthetic events ---
@@ -1550,6 +1625,22 @@
   // its timers are gone, so it would never fade.
   for (const stale of document.querySelectorAll("claude-mcp-glow")) stale.remove();
   let glowTimer = null;
+  let glowPlacer = null;
+
+  // Everything outside an open modal dialog is inert, and drawn underneath it:
+  // what the user should be able to press goes into the dialog then, on the top
+  // layer (where the dialog's own place and size don't matter).
+  function putOnPage(host) {
+    let top = document.elementFromPoint(0, 0);
+    while (top?.shadowRoot?.elementFromPoint(0, 0) && top.shadowRoot.elementFromPoint(0, 0) !== top) top = top.shadowRoot.elementFromPoint(0, 0);
+    while (top && !top.matches("dialog:modal")) top = parentOf(top);
+    const dialog = top || [...document.querySelectorAll("dialog:modal")].at(-1);
+    const home = dialog || document.documentElement;
+    if (host.parentNode === home) return;
+    host.popover = dialog ? "manual" : null;
+    home.appendChild(host);
+    if (dialog) host.showPopover();
+  }
 
   function buildGlow() {
     const host = document.createElement("claude-mcp-glow");
@@ -1633,7 +1724,8 @@
       glowStop.disabled = false;
       glowStop.textContent = "Stop";
     }
-    if (!glowHost.isConnected) document.documentElement.appendChild(glowHost);
+    putOnPage(glowHost);
+    glowPlacer ||= setInterval(() => putOnPage(glowHost), 300); // (a dialog can open or close meanwhile)
     if (Date.now() >= hiddenForCaptureUntil) glowHost.style.setProperty("visibility", "visible", "important");
     clearTimeout(glowTimer);
     glowTimer = setTimeout(removeGlow, GLOW_LINGER_MS);
@@ -1641,6 +1733,8 @@
 
   function removeGlow() {
     clearTimeout(glowTimer);
+    clearInterval(glowPlacer);
+    glowPlacer = null;
     glowHost?.remove();
   }
 
@@ -1659,6 +1753,44 @@
     });
   }
 
+  // --- How the page reacts to what's done in it ---
+  // How long after the last action here (the user's while recording, or
+  // Claude's) the page went on changing: a profile's next step waits as long
+  // (see letPageReact in profiles.js).
+
+  const REACTION_MS = 5000; // a change that comes later isn't taken for one
+  let reaction = null; // { at, changedAt }: the last action, and the page's last change after it
+  let reactionTimer = null;
+  const reactions = new MutationObserver((changes) => {
+    const own = ({ target, addedNodes, removedNodes }) => isOurs(target) ||
+      (addedNodes.length + removedNodes.length > 0 && [...addedNodes, ...removedNodes].every(isOurs));
+    const theirs = changes.filter((change) => !own(change));
+    if (!theirs.length) return;
+    if (reaction && Date.now() - reaction.at < REACTION_MS) reaction.changedAt = Date.now();
+    if (recordingOn) noteReveals(theirs);
+  });
+
+  function noteAction() {
+    reaction = { at: Date.now(), changedAt: 0 };
+    watchChanges();
+  }
+  function watchChanges() {
+    reactions.observe(document, {
+      subtree: true, childList: true, characterData: true,
+      attributeFilter: ["class", "style", "hidden", "open", "disabled", "aria-hidden", "aria-expanded"],
+    });
+    clearTimeout(reactionTimer);
+    if (!recordingOn) reactionTimer = setTimeout(() => reactions.disconnect(), REACTION_MS);
+  }
+
+  // Before the next action: that time in ms, if it's more than a moment, or
+  // "page" if nothing was done in this page yet (the last action led to it).
+  function waitedFor() {
+    if (!reaction) return "page";
+    const took = reaction.changedAt - reaction.at;
+    return took >= 100 ? took : undefined;
+  }
+
   // --- Anchors: an element described so it can be found again ---
   // A profile (see profiles.js) keeps, for each element it acts on, what a
   // person would call it (its role and name, or its text), which of the
@@ -1668,8 +1800,19 @@
   const ANCHOR_CLIMB = 4; // levels up to the control around what was clicked
   const ANCHOR_POOL_MAX = 4000; // elements of one tag compared at most
 
-  // The button around an icon, the link around its text.
+  // The rich text editor el is in (the whole of it), or null.
+  function editorOf(el) {
+    if (el.matches?.("input, textarea, select")) return null;
+    let editor = null;
+    for (let node = el; node?.isContentEditable; node = node.parentElement) editor = node;
+    return editor;
+  }
+
+  // The button around an icon, the link around its text, the editor around
+  // what's written in it.
   function anchorElement(el) {
+    const editor = editorOf(el);
+    if (editor && editor !== document.body && editor !== document.documentElement) return editor;
     let node = el;
     for (let i = 0; node && i <= ANCHOR_CLIMB; i++, node = parentOf(node)) {
       if (node.nodeType === 1 && isInteractive(node)) return node;
@@ -1677,39 +1820,77 @@
     return el;
   }
 
+  // In a shadow root, the path to its host comes first, then `IN_SHADOW`.
+  const IN_SHADOW = " >>> ";
+  const shadowOf = (el) => (el.getRootNode() instanceof ShadowRoot ? el.getRootNode() : null);
   function cssPath(el) {
+    const root = shadowOf(el) || document;
     const parts = [];
-    for (let node = el; node?.nodeType === 1 && node !== document.documentElement && parts.length < 10; node = node.parentElement) {
-      if (node.id && document.querySelectorAll(`#${CSS.escape(node.id)}`).length === 1) {
+    // (As far up as it takes for the path to lead to this element alone.)
+    const unclear = () => parts.length < 10 || root.querySelectorAll(parts.join(" > ")).length > 1;
+    for (let node = el; node?.nodeType === 1 && node !== document.documentElement && unclear(); node = node.parentElement) {
+      if (node.id && root.querySelectorAll(`#${CSS.escape(node.id)}`).length === 1) {
         parts.unshift(`#${CSS.escape(node.id)}`);
         break;
       }
-      let part = CSS.escape(node.localName);
-      const parent = node.parentElement;
-      if (parent) {
-        const same = [...parent.children].filter((child) => child.localName === node.localName);
-        if (same.length > 1) part += `:nth-of-type(${same.indexOf(node) + 1})`;
-      }
-      parts.unshift(part);
+      parts.unshift(pathPart(node));
     }
-    return parts.join(" > ");
+    const path = parts.join(" > ");
+    return root === document ? path : cssPath(root.host) + IN_SHADOW + path;
+  }
+
+  function pathPart(node) {
+    const part = CSS.escape(node.localName);
+    const same = [...(node.parentNode?.children || [])].filter((child) => child.localName === node.localName);
+    return same.length > 1 ? `${part}:nth-of-type(${same.indexOf(node) + 1})` : part;
+  }
+
+  // The element a path leads to; null if it could be several.
+  function atPath(css) {
+    let root = document;
+    let el = null;
+    for (const part of css.split(IN_SHADOW)) {
+      const found = root?.querySelectorAll(part) || [];
+      el = found.length === 1 ? found[0] : null;
+      root = el?.shadowRoot;
+    }
+    return el;
+  }
+
+  // The page's open shadow roots, those inside others too.
+  function shadowRoots(root = document, found = []) {
+    for (const el of root.querySelectorAll("*")) {
+      if (!el.shadowRoot) continue;
+      found.push(el.shadowRoot);
+      shadowRoots(el.shadowRoot, found);
+    }
+    return found;
   }
 
   const anchorText = (el) => (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 120);
-  const anchorName = (el) => (getAccessibleName(el) || "").slice(0, 200);
+  // (<input type="submit" value="Send">: what it says is its value.)
+  const buttonValue = (el) => (el.localName === "input" && /^(submit|button|reset)$/i.test(el.getAttribute("type") || "") ? el.value.trim() : "");
+  const anchorName = (el) => (getAccessibleName(el) || buttonValue(el)).slice(0, 200);
 
   // Whether el is what the anchor describes, by role, name (or text) and type.
+  // One with neither name nor text (an icon) fits only what has neither.
   function fitsAnchor(el, anchor) {
-    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    if (!el || el.nodeType !== 1 || (!isVisible(el) && !anchor.hidden)) return false;
     if ((getRole(el) || "") !== anchor.role) return false;
     if (anchor.type && (el.getAttribute("type") || "").toLowerCase() !== anchor.type) return false;
     if (anchor.name) return anchorName(el) === anchor.name;
-    return !anchor.text || anchorText(el) === anchor.text;
+    if (anchor.text) return anchorText(el) === anchor.text;
+    const name = anchorName(el);
+    // (What an editor or a text area holds isn't what it's called.)
+    if (editorOf(el)) return !name || name.startsWith(anchorText(el) || name + " ");
+    return !name && (el.localName === "textarea" || !anchorText(el));
   }
 
   // The visible elements the anchor describes, in page order.
   function sameAsAnchor(anchor) {
-    const pool = document.getElementsByTagName(anchor.tag);
+    const pool = anchor.css?.includes(IN_SHADOW)
+      ? shadowRoots().flatMap((root) => [...root.querySelectorAll(CSS.escape(anchor.tag))])
+      : document.getElementsByTagName(anchor.tag);
     const out = [];
     for (let i = 0; i < pool.length && i < ANCHOR_POOL_MAX; i++) {
       if (fitsAnchor(pool[i], anchor)) out.push(pool[i]);
@@ -1717,18 +1898,68 @@
     return out;
   }
 
+  // The text of the row (item, card) an element is in tells it from others
+  // like it, which a changed list has at other places. A row is what holds
+  // one of several like it, or a list's item; "" if there's no such text, or
+  // so much of it that it's a part of the page rather than a row.
+  const ROWS = "li, tr, [role=row], [role=listitem], [role=treeitem]";
+  const MAX_ROW_TEXT = 500;
+  const rowText = (el) => (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+
+  function rowAround(el, same) {
+    const holds = new Map(); // element -> how many of `same` are in it
+    for (const one of same) {
+      for (let up = one; up; up = parentOf(up)) holds.set(up, (holds.get(up) || 0) + 1);
+    }
+    const own = rowText(el);
+    for (let row = el; row && row !== document.body && row !== document.documentElement; row = parentOf(row)) {
+      const text = rowText(row);
+      if (text.length > MAX_ROW_TEXT) return "";
+      if (text && text !== own && (row.matches(ROWS) || holds.get(parentOf(row)) > holds.get(row))) return text;
+    }
+    return "";
+  }
+
+  // Of the elements like the anchor's, the one in the row it was in: null if
+  // that row isn't there, or if it can't be told which one it is.
+  function findInRow(anchor, same, byPlace) {
+    const inRow = [];
+    for (const el of same) {
+      const path = [];
+      for (let up = el; up; path.unshift(pathPart(up)), up = parentOf(up)) {
+        const text = rowText(up);
+        if (text === anchor.row) inRow.push({ el, there: el === byPlace || anchor.css.endsWith(path.join(" > ")) });
+        if (text.length >= anchor.row.length) break;
+      }
+    }
+    // (By its place in the row, too: a row can have several icons.)
+    const there = inRow.filter((one) => one.there);
+    const left = (there.length || !(anchor.name || anchor.text) ? there : inRow).map((one) => one.el);
+    return [byPlace, same[anchor.nth || 0]].find((el) => left.includes(el)) || (left.length === 1 ? left[0] : null);
+  }
+
   function anchorOf(el) {
     if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return null;
     const node = anchorElement(el);
+    if (shadowOf(node)) watchPasswords(shadowOf(node));
     const anchor = { role: getRole(node) || "", name: anchorName(node), tag: node.localName, css: cssPath(node) };
-    if (!anchor.name) {
-      const text = anchorText(node);
-      if (text) anchor.text = text;
+    const text = anchorText(node);
+    // (What an editor holds isn't what it's called.)
+    if (editorOf(node)) {
+      if (text && anchor.name.startsWith(text)) anchor.name = "";
+    } else if (!anchor.name && text) {
+      anchor.text = text;
     }
     const type = node.getAttribute("type");
     if (type) anchor.type = type.toLowerCase();
-    const nth = sameAsAnchor(anchor).indexOf(node);
+    if (!isVisible(node)) anchor.hidden = true; // (a checkbox behind a drawn one)
+    const same = sameAsAnchor(anchor);
+    const nth = same.indexOf(node);
     if (nth > 0) anchor.nth = nth;
+    const row = editorOf(node) ? "" : rowAround(node, same);
+    if (row) anchor.row = row;
+    // (The only one called that: its row only counts if there are more later.)
+    if (row && same.length < 2 && (anchor.name || anchor.text)) anchor.alone = true;
     return anchor;
   }
 
@@ -1736,15 +1967,23 @@
     if (!anchor?.tag) return null;
     let byPlace = null;
     try {
-      byPlace = anchor.css ? document.querySelector(anchor.css) : null;
+      byPlace = anchor.css ? atPath(anchor.css) : null;
     } catch {
       // (A path this page can't parse.)
     }
+    if (anchor.row) {
+      const rows = sameAsAnchor(anchor);
+      if (!anchor.alone || rows.length > 1) return findInRow(anchor, rows, byPlace);
+    }
     if (fitsAnchor(byPlace, anchor)) return byPlace;
     const same = sameAsAnchor(anchor);
-    if (same.length) return same[Math.min(anchor.nth || 0, same.length - 1)];
+    // Known by its place alone, and not there: another icon may do something
+    // else entirely. Only a text field can be told, if it's the only one.
+    if (!anchor.name && !anchor.text) return same.length === 1 && isEditable(same[0]) ? same[0] : null;
+    // (Fewer of them than there were: which one was meant can't be told.)
+    if (same.length) return same[anchor.nth || 0] || null;
     // Where it was, the same kind of element, its name changed (a count in
-    // a button, say). Not for one that was known by its name alone.
+    // a button, say). Not for one that was known by its name.
     if (byPlace && isVisible(byPlace) && byPlace.localName === anchor.tag && (getRole(byPlace) || "") === anchor.role && !anchor.name) return byPlace;
     return null;
   }
@@ -1753,119 +1992,588 @@
     const until = Date.now() + Math.max(0, Math.min(Number(waitMs) || 0, 10000));
     for (;;) {
       const el = findByAnchor(anchor);
-      if (el) return { ref: getOrAssignRef(el) };
+      if (el) return { ref: getOrAssignRef(el), state: toggleState(el) };
       if (Date.now() >= until) {
         const what = `${anchor.role || anchor.tag}${anchor.name ? ` "${anchor.name.slice(0, 60)}"` : anchor.text ? ` "${anchor.text.slice(0, 60)}"` : ""}`;
-        return { error: `no ${what} on the page` };
+        if (anchor.row && !anchor.alone) return { error: `no ${what} in the row "${anchor.row.slice(0, 80)}" on the page` };
+        return { error: `no ${what} ${anchor.name || anchor.text ? "on the page" : "where it was, and it has no name to find it by"}` };
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
 
+  // Whether a switch or a toggle button is on ("true", "false"); undefined
+  // for anything else.
+  const toggleState = (el) => el.getAttribute("aria-checked") ?? el.getAttribute("aria-pressed") ?? undefined;
+  // What a click makes of that.
+  function stateAfter(el, before = toggleState(el)) {
+    if (before === undefined) return undefined;
+    return before === "true" && !/radio/.test(getRole(el) || "") ? "false" : "true";
+  }
+
+  // Where in an element a point is, as parts of its width and height, if it
+  // matters: in a canvas, a map or a calendar's day, not on a button or in a
+  // line of text.
+  const ONE_THING = "a, button, input, select, textarea, label, summary, option, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=option], [role^=menuitem]";
+  function spotIn(el, x, y) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || el.matches(ONE_THING) || editorOf(el) || (r.height < 60 && anchorText(el))) return undefined;
+    return [(x - r.left) / r.width, (y - r.top) / r.height].map((part) => Math.round(Math.min(Math.max(part, 0), 1) * 1e4) / 1e4);
+  }
+
+  // Whether typing into a field leaves nothing of what it holds.
+  function typesAfresh(el) {
+    if (isTextField(el)) return !el.value || allSelected.has(el) || (el.selectionStart === 0 && el.selectionEnd === el.value.length);
+    return Boolean(editorOf(el)) && isEmptyEditor(editorOf(el));
+  }
+
+  // Fields that were type=password at some time: a "show password" button
+  // makes them ordinary text fields.
+  const passwordFields = new WeakSet();
+  const passwordWatcher = new MutationObserver((changes) => {
+    for (const { target, oldValue } of changes) {
+      if ((oldValue || "").toLowerCase() === "password") passwordFields.add(target);
+    }
+  });
+  const watchPasswords = (root) => passwordWatcher.observe(root, { subtree: true, attributeFilter: ["type"], attributeOldValue: true });
+  watchPasswords(document);
+
+  // "user_password", "loginPassword" and "cvv2" as words: "user password",
+  // "login password", "cvv 2".
+  const asWords = (name) => name
+    .normalize("NFD").replace(/\p{M}/gu, "")
+    .replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])|[A-Za-z](?=\d)|\d(?=[A-Za-z])/g, "$& ")
+    .replace(/[^A-Za-z0-9]+/g, " ")
+    .toLowerCase()
+    .trim();
+
+  const SECRET_WORDS = new RegExp([
+    /\bpass\b|pass ?(word|code)|passwd|\bpin\b|\bssn\b/,
+    /\b(otp|otc|totp|mfa|2 ?fa)\b|one ?time|two ?factor|\bcvv\b|\bcvc\b|card ?(number|num\b|no\b)|\bcc ?(number|num|no)\b/,
+    /passwort|kennwort|contrasena|mot de passe|\bsenha\b|wachtwoord|losenord|\bsifre|mat khau/,
+    // A code by itself ("Enter code"), or one of these: not a postal or a
+    // promotion code.
+    /^(enter )?(the |your )?(\d )?(digit )?(code|codigo|codice|kode|kod)( \d)?$/,
+    // One of the boxes a code goes into ("Digit 1 of 6").
+    /\bdigit \d/,
+    /\b(verif\w*|auth|authentication|authenticator|confirm\w*|security|access|log ?in|sign ?in|sms|e ?mail|backup|recovery|digit|pin|temporary) ?(code|codigo|kode)\b/,
+    /\b(code|codigo|codice|kode) (de |di |d )?(verif\w*|auth\w*|confirm\w*|secur\w*|segur\w*|acces\w*|sicurezza)/,
+  ].map((words) => words.source).join("|"));
+  const SECRET_IN_OTHER_SCRIPTS = /密[碼码]|口令|[驗验][證证][碼码]|校[驗验][碼码]|[動动][態态][碼码]|卡[號号]|パスワード|暗証番号|認証(コード|番号)|確認コード|カード番号|비밀번호|인증\s?(번호|코드)|카드\s?번호|парол|код (подтверждения|из)|номер карты|hasło/i;
+  const SIGN_IN = /\b(sign ?(in|on)|log ?(in|on)|auth|authenticate|authentication|verif\w*|challenge|checkpoint|two ?(step|factor)|2 ?fa|mfa|totp|otp)\b/;
+
+  // Whether digits are a card's: 13 to 19 of them, with the right check digit.
+  function isCardNumber(digits) {
+    if (!/^\d{13,19}$/.test(digits)) return false;
+    const sum = [...digits].reverse().reduce((total, digit, i) => total + (i % 2 ? [0, 2, 4, 6, 8, 1, 3, 5, 7, 9][digit] : Number(digit)), 0);
+    return sum % 10 === 0;
+  }
+
+  // One of a few boxes in a row that take a character each: a code's.
+  function isCodeBox(el) {
+    const box = 'input[maxlength="1"]';
+    let around = el.matches(box) ? el.parentElement : null;
+    for (let up = 0; around && up < 4; up++, around = around.parentElement) {
+      if (around.querySelectorAll(box).length > 2) return true;
+    }
+    return false;
+  }
+
   // Fields whose values a profile doesn't keep: passwords, one-time codes,
-  // card numbers.
+  // card numbers. By what the field is called, or by what's in it: a card's
+  // number, or a few digits in a sign-in form that aren't the user's name.
   function isSensitiveField(el) {
     if (!el?.matches?.("input, textarea")) return false;
-    if ((el.getAttribute("type") || "").toLowerCase() === "password") return true;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "password" || passwordFields.has(el)) return true;
+    if (/^(checkbox|radio|button|submit|reset|image|range|color|file)$/.test(type)) return false;
+    if (isCodeBox(el)) return true;
     const autocomplete = (el.getAttribute("autocomplete") || "").toLowerCase();
     if (/one-time-code|current-password|new-password|\bcc-|transaction-/.test(autocomplete)) return true;
-    const hints = `${el.name || ""} ${el.id || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("placeholder") || ""}`.toLowerCase();
-    return /\bpass(word|code)?\b|passwd|\botp\b|one.?time|verification.?code|security.?code|\bcvv\b|\bcvc\b|card.?number|\bpin\b|\bssn\b/.test(hints);
+    const hints = [el.name, el.id, el.getAttribute("aria-label"), el.getAttribute("placeholder"), getAccessibleName(el)].filter((hint) => typeof hint === "string");
+    if (hints.some((hint) => SECRET_WORDS.test(asWords(hint)) || SECRET_IN_OTHER_SCRIPTS.test(hint))) return true;
+    const value = String(el.value ?? "").trim();
+    if (isCardNumber(value.replace(/[ -]/g, ""))) return true;
+    if (!/^\d{1,8}$/.test(value) || /\b(user|name|login|e ?mail|phone|mobile|tel|account|member|student|customer|employee|id)\b/.test(asWords(hints.join(" ")))) return false;
+    const form = el.closest("form");
+    return SIGN_IN.test(asWords([location.pathname, ...["action", "id", "name"].map((attr) => form?.getAttribute(attr))].filter(Boolean).join(" ")));
   }
 
   // --- Recording the user's own actions (a profile: see profiles.js) ---
   // Only what the user does (trusted events), in the page itself: clicks,
-  // what fields end up holding, Enter and Escape. A password's or a code's
-  // value isn't kept, only that the user typed one there.
+  // what fields and editors end up holding, Enter, Escape, shortcuts, the
+  // arrow keys where they choose something, going back and forward, and their
+  // answers to the page's questions. A password's or a code's value isn't
+  // kept, only that the user typed one there, and neither is a file they
+  // chose. Of what isn't recorded (what's done in a frame, a drag), it's told
+  // that there was something: see tellLeftOut.
 
   let recordingOn = false;
-  const recordedValues = new WeakMap(); // field -> the value last recorded
+  // field -> the value last recorded; null once it's typed in again
+  let recordedValues = new WeakMap();
+  let typedEditor = null; // the rich text editor typed in since its text was last recorded
+  let typedOver = false; // it held something before that, not just what was recorded
+  let typedMore = false; // it held what was recorded
+  let pendingEnter = null; // Enter in a text area or an editor (see settleEnter)
+  let labelledBox = null; // { box, instead }: the checkbox whose label was clicked last
+  let heldAnswers = null; // the user's answers while a click changes a checkbox: its step is still to come
   const ENTER_CLICK_MS = 500;
+  const ENTER_LOOK_MS = 300;
+  const PAGE_REACTS_MS = 300;
   let enterAt = 0; // when Enter was last pressed
+  let actedAt = 0; // when the user last clicked or pressed a key
+  let waited; // waitedFor, before what the user is doing now
+  let fieldWaits = new WeakMap(); // field -> the same, before they typed in it
+  let pressed = null; // { el, state, x, y, at }: the mouse button going down, and the switch's state then
+  let heldAtFirst = null; // field -> what it held when the user first did something here
+  let pointedAt = null; // { el, at }: what the mouse last went over
+  let scrolledAt = null; // { el, at }: what was last scrolled
+  let revealed = new WeakMap(); // element -> { hover?, scroll? }: what it appeared after
 
   const isOurs = (el) => el === glowHost || el === ask?.host || /^claude-mcp-/.test(el?.localName || "");
   const eventTarget = (event) => event.composedPath?.()[0] || event.target;
-  const sendStep = (step) => chrome.runtime.sendMessage({ type: "recordStep", step }).catch(() => {});
+  // extra: clicks (in a row); instead: it's what the click before it did;
+  // again: an editor's text, with what was recorded of it before.
+  function sendStep(step, extra = {}) {
+    recordEditor(); // (what was typed before this step comes before it)
+    chrome.runtime.sendMessage({ type: "recordStep", step, ...extra }).catch(() => {});
+  }
+  // What can't be recorded (see recordingNote in profiles.js).
+  const tellLeftOut = (what) => chrome.runtime.sendMessage({ type: "recordLeftOut", what }).catch(() => {});
 
-  function recordField(el) {
+  // Editors send no "change": their text is recorded when the user goes on to
+  // something else. Not one that held something before: playing it can't tell
+  // what was typed where, so that's left to the user.
+  function recordEditor() {
+    settleEnter();
+    const el = typedEditor;
+    typedEditor = null;
+    if (el?.isConnected) recordEditorText(el, anchorOf(el), editorText(el));
+  }
+
+  function recordEditorText(el, target, value) {
+    if (!target) return;
+    recordedValues.set(el, typedOver ? null : value);
+    if (typedOver) tellLeftOut("editors");
+    sendStep({ action: "fill", target, wait: fieldWaits.get(el), ...(typedOver ? { sensitive: true } : { value }) }, typedMore ? { again: true } : {});
+  }
+
+  // Enter in a text area or an editor is a new line, unless the page takes it
+  // (to send a message, say). Which one, the text shows a moment later, or
+  // when the user goes on: a line typed (inserted: see onRecordedInput), or
+  // more of them than before.
+  function settleEnter() {
+    if (!pendingEnter) return;
+    const { el, target, before, sensitive, timer, inserted, wait } = pendingEnter;
+    pendingEnter = null;
+    clearTimeout(timer);
+    const editor = el === typedEditor;
+    const now = !el.isConnected ? "" : el.localName === "textarea" ? el.value : editorText(el);
+    const lines = (string) => string.split("\n").length;
+    if ((now.trim() || !before.trim()) && (inserted || lines(now) > lines(before))) return;
+    if (before.trim() && editor) {
+      typedEditor = null;
+      recordEditorText(el, target, before);
+    } else if (before.trim() && target && el.localName === "textarea" && typeof recordedValues.get(el) !== "string") {
+      recordedValues.set(el, before);
+      sendStep({ action: "fill", target, wait: fieldWaits.get(el), ...(sensitive ? { sensitive } : { value: before }) });
+    }
+    sendStep({ action: "key", key: "Enter", wait, ...(target ? { target } : {}) });
+  }
+
+  // Only what the user typed there since it was last recorded: what the page
+  // made of it isn't theirs. byKey: before a key in it.
+  function recordField(el, byKey = false) {
     const target = anchorOf(el);
     if (!target) return;
     const type = (el.getAttribute("type") || "").toLowerCase();
-    if (type === "file") return; // (files aren't kept)
+    if (/^(file|button|submit|reset|image)$/.test(type)) {
+      if (type === "file" && !byKey) sendStep({ action: "fill", target, wait: waited, sensitive: true });
+      return;
+    }
     if (type === "checkbox" || type === "radio") {
-      sendStep({ action: "fill", target, value: String(el.checked) });
+      sendStep({ action: "fill", target, wait: waited, value: String(el.checked) }, labelledBox?.box === el && labelledBox.instead ? { instead: true } : {});
+      labelledBox = null;
+      for (const answer of heldAnswers || []) sendAnswer(answer);
+      heldAnswers = null;
       return;
     }
-    if (recordedValues.get(el) === el.value) return;
+    const last = recordedValues.get(el);
+    if (typeof last === "string" || (byKey && last === undefined && !el.value)) return;
     recordedValues.set(el, el.value);
+    const step = { action: "fill", target, wait: fieldWaits.get(el) };
     if (isSensitiveField(el)) {
-      sendStep({ action: "fill", target, sensitive: true });
+      sendStep({ ...step, sensitive: true });
       return;
     }
-    sendStep({ action: "fill", target, value: el.value });
+    const chosen = el.localName === "select" && el.multiple ? Array.from(el.selectedOptions, (option) => option.value) : null;
+    sendStep({ ...step, ...(chosen ? { value: chosen.join(", "), values: chosen } : { value: el.value }) });
   }
 
+  // A sign-in that something else filled in (a password manager: no event
+  // tells of that) since the user began here, before they send it.
+  function recordFilledIn(near) {
+    for (const root of new Set([document, near.getRootNode()])) {
+      for (const secret of root.querySelectorAll('input[type="password"]')) {
+        if (!filledIn(secret)) continue;
+        const form = secret.closest("form") || root;
+        for (const field of form.querySelectorAll("input")) if (filledIn(field)) recordField(field);
+      }
+    }
+  }
+  const filledIn = (el) => isTextField(el) && el.value && !el.readOnly && !el.disabled && isVisible(el) &&
+    !recordedValues.has(el) && el.value !== heldAtFirst?.get(el);
+
+  // What the user does next begins: before the page can answer it.
+  function beginAction() {
+    heldAtFirst ||= new WeakMap(Array.from(document.querySelectorAll("input"), (el) => [el, el.value]));
+    waited = waitedFor();
+    noteAction();
+  }
+
+  function onRecordedPress(event) {
+    if (!event.isTrusted) return;
+    const el = eventTarget(event);
+    if (!(el instanceof Element) || isOurs(el)) return;
+    settleEnter();
+    beginAction();
+    pressed = { el, state: toggleState(anchorElement(el)), x: event.clientX, y: event.clientY, at: Date.now() };
+    // The field typed in until now, if the page keeps the focus there (a list
+    // of suggestions): no "change" comes then.
+    const field = focusedElement();
+    if (isTextField(field) && recordedValues.get(field) === null && !isWithin(el, field)) recordField(field);
+    recordFilledIn(el);
+  }
+
+  // Moving something with the mouse isn't a step. (Selecting text and a
+  // slider's own handle aren't that.)
+  function onRecordedRelease(event) {
+    if (!event.isTrusted || !pressed || Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) < 10) return;
+    if (pressed.el.closest("input, textarea, select") || editorOf(pressed.el) || !window.getSelection().isCollapsed) return;
+    if (!(scrolledAt?.at >= pressed.at)) tellLeftOut("drags");
+  }
+  const onRecordedDrop = (event) => event.isTrusted && tellLeftOut("drags");
+
+  function onRecordedPointing(event) {
+    if (event.isTrusted) pointedAt = { el: eventTarget(event), at: Date.now() };
+  }
+  function onRecordedScroll(event) {
+    scrolledAt = { el: eventTarget(event), at: Date.now() };
+  }
+
+  // What the page shows or adds right after the mouse went over something or
+  // something was scrolled, with nothing else done since.
+  function noteReveals(changes) {
+    const since = (cause, ms) => (cause && Date.now() - cause.at < ms && !(reaction?.at > cause.at) ? cause.el : undefined);
+    const cause = { hover: since(pointedAt, 500), scroll: since(scrolledAt, 3000) };
+    if (!cause.hover && !cause.scroll) return;
+    for (const { type, target, addedNodes } of changes) {
+      for (const node of type === "childList" ? addedNodes : [target]) revealed.set(node, cause);
+    }
+  }
+
+  // For an element that came up so, how to have it come up again.
+  function broughtBy(el) {
+    for (let up = el; up; up = parentOf(up)) {
+      const cause = revealed.get(up);
+      if (!cause) continue;
+      const { hover, scroll } = cause;
+      const box = scroll instanceof Element ? scroll : document.scrollingElement;
+      return {
+        ...(hover?.isConnected && !isWithin(hover, el) ? { hover: anchorOf(hover) } : {}),
+        ...(scroll && box ? { scroll: { top: Math.round(box.scrollTop), ...(scroll === box ? { target: anchorOf(box) } : {}) } } : {}),
+      };
+    }
+    return {};
+  }
+
+  // Whether el only shows while the mouse is over something by the page's
+  // styles: a script's mouse can't bring that about.
+  let hoverStyles = { sheets: -1, selectors: [] }; // of the rules that show something so
+  function shownByHover(el) {
+    const { length } = document.styleSheets;
+    if (hoverStyles.sheets !== length) {
+      hoverStyles = { sheets: length, selectors: [] };
+      const collect = (rules) => {
+        for (const rule of rules) {
+          if (rule.selectorText?.includes(":hover") && /^(?!none|hidden)./.test(rule.style.display || rule.style.visibility)) hoverStyles.selectors.push(rule.selectorText);
+          if (rule.cssRules?.length) collect(rule.cssRules);
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try {
+          collect(sheet.cssRules);
+        } catch {
+          // (Another site's.)
+        }
+      }
+    }
+    for (let up = el; up; up = up.parentElement) if (hoverStyles.selectors.some((selector) => up.matches(selector))) return true;
+    return false;
+  }
+
+  // The step for a click, with what playing it needs to know.
+  function clickStep(action, event) {
+    const el = eventTarget(event);
+    if (!(el instanceof Element) || isOurs(el)) return null;
+    const target = anchorOf(el);
+    if (!target) return null;
+    const node = anchorElement(el);
+    const modifiers = heldKeys(event);
+    if (shownByHover(node)) tellLeftOut("hovers");
+    return {
+      action, target, wait: waited, ...(modifiers ? { modifiers } : {}), ...broughtBy(node),
+      // (By a key, a click has no place.)
+      spot: event.detail || event.button ? spotIn(node, event.clientX, event.clientY) : undefined,
+    };
+  }
+
+  const heldKeys = (event) => ["ctrl", "alt", "shift", "meta"].filter((key) => event[`${key}Key`]).join("+");
+
   function onRecordedClick(event) {
-    if (!event.isTrusted || event.button !== 0 || event.detail > 1) return;
+    if (!event.isTrusted || event.button !== 0) return;
     // Enter in a field or on a button makes Firefox click too (the form's
     // Send button, say): the key is the step.
     if (event.detail === 0 && Date.now() - enterAt < ENTER_CLICK_MS) return;
     const el = eventTarget(event);
     if (!(el instanceof Element) || isOurs(el)) return;
+    actedAt = Date.now();
+    const modifiers = heldKeys(event);
     // Checkboxes, radio buttons and lists are kept by their value instead.
-    const field = el.closest?.("input, select");
-    if (field && (field.localName === "select" || ["checkbox", "radio"].includes((field.getAttribute("type") || "").toLowerCase()))) return;
-    const target = anchorOf(el);
-    if (target) sendStep({ action: "left_click", target });
+    // One clicked by its label, too (often a drawn one, with the real one
+    // hidden), once it has changed. With a key held, a click can do more.
+    const near = el.closest("a, button, input, select, textarea, label");
+    const field = near?.localName === "label" ? near.control : near;
+    const box = field?.localName === "input" && ["checkbox", "radio"].includes((field.getAttribute("type") || "").toLowerCase());
+    if (near?.localName === "select") return;
+    // (A click on a label clicks its box as well.)
+    if (box && near === field && (!modifiers || labelledBox?.box === field)) {
+      heldAnswers ||= [];
+      setTimeout(() => (heldAnswers = null));
+      return;
+    }
+    labelledBox = box && near !== field ? { box: field, instead: !modifiers } : null;
+    const step = clickStep("left_click", event);
+    const node = anchorElement(el);
+    if (step) sendStep({ ...step, state: stateAfter(node, pressed && anchorElement(pressed.el) === node ? pressed.state : undefined) }, { clicks: event.detail });
+    pressed = null;
+  }
+
+  // A right-click, if the page has a menu of its own for it.
+  function onRecordedMenu(event) {
+    if (!event.isTrusted || event.button !== 2) return;
+    const step = clickStep("right_click", event);
+    if (step) setTimeout(() => recordingOn && event.defaultPrevented && sendStep(step));
   }
 
   function onRecordedDoubleClick(event) {
-    if (!event.isTrusted) return;
-    const el = eventTarget(event);
-    if (!(el instanceof Element) || isOurs(el)) return;
-    const target = anchorOf(el);
-    if (target) sendStep({ action: "double_click", target });
+    const step = event.isTrusted && clickStep("double_click", event);
+    if (step) sendStep(step);
   }
 
   function onRecordedChange(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || !recordingOn) return;
     const el = eventTarget(event);
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) recordField(el);
   }
 
-  function onRecordedKey(event) {
-    if (!event.isTrusted || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key !== "Enter" && event.key !== "Escape") return;
-    const el = focusedElement();
-    if (event.key === "Enter" && el?.localName === "textarea") return; // a new line in the text
-    if (event.key === "Enter") enterAt = Date.now();
-    const inPage = el && el !== document.body && el !== document.documentElement && !isOurs(el);
-    // The value first: Enter often sends the form before "change" comes.
-    if (inPage && el.matches?.("input, textarea, select")) recordField(el);
-    sendStep({ action: "key", key: event.key, ...(inPage ? { target: anchorOf(el) } : {}) });
+  function onRecordedBeforeInput(event) {
+    if (!event.isTrusted) return;
+    if (!/^insert(LineBreak|Paragraph)$/.test(event.inputType)) settleEnter();
+    const el = eventTarget(event);
+    const editor = el instanceof Element && !isOurs(el) ? editorOf(el) : null;
+    if (!editor || editor === typedEditor) return;
+    recordEditor();
+    typedEditor = editor;
+    fieldWaits.set(editor, waited);
+    const empty = isEmptyEditor(editor);
+    typedMore = !empty && recordedValues.get(editor) === editorText(editor);
+    typedOver = !empty && !typedMore;
   }
+
+  function onRecordedInput(event) {
+    if (!event.isTrusted) return;
+    const el = eventTarget(event);
+    if (recordedValues.get(el) !== null) fieldWaits.set(el, waited);
+    recordedValues.set(el, null);
+    noteAction();
+    if (pendingEnter && /^insert(LineBreak|Paragraph)$/.test(event.inputType) && isWithin(el, pendingEnter.el)) pendingEnter.inserted = true;
+    // (A field that a web component keeps to itself.)
+    if (el instanceof Element && !el.matches("input, textarea, select") && !editorOf(el)) tellLeftOut("closed");
+    // ("change", which comes next, doesn't leave a web component.)
+    if (el instanceof Element) shadowOf(el)?.addEventListener("change", onRecordedChange, true);
+  }
+
+  // The focus left an element, or the page: into a frame, maybe.
+  function onRecordedBlur() {
+    recordEditor();
+    setTimeout(noteFrameUse);
+  }
+
+  function noteFrameUse() {
+    if (recordingOn && /^i?frame$/.test(focusedElement()?.localName)) tellLeftOut("frames");
+  }
+
+  // Whether an arrow key, Home, End or Space does something in el that no
+  // other event tells: not moving the caret in a text, changing a value, or
+  // pressing a button, but choosing in a list of suggestions or in a menu.
+  function choosesByKey(el, key) {
+    if (el.localName === "input" || el.localName === "textarea" || editorOf(el)) {
+      if (key !== "ArrowUp" && key !== "ArrowDown") return false;
+      const oneLine = el.localName === "input" && /^(|text|search|email|url|tel)$/.test((el.getAttribute("type") || "").toLowerCase());
+      return oneLine || el.getAttribute("aria-expanded") === "true" || el.hasAttribute("aria-activedescendant");
+    }
+    return el.localName !== "select" && !(key === " " && el.matches("button, summary"));
+  }
+
+  const isKeyIn = (el) => Boolean(el) && el !== document.body && el !== document.documentElement && !isOurs(el);
+
+  // Keys with ctrl, alt or cmd held, and those outside text fields: some apps
+  // take them. Not those that edit a text: it's kept as it ends up.
+  function recordShortcut(event) {
+    const { key } = event;
+    if (event.repeat || event.getModifierState("AltGraph")) return;
+    const el = focusedElement();
+    const inPage = isKeyIn(el);
+    const inText = inPage && (isEditable(el) || el.localName === "select");
+    const held = event.ctrlKey || event.metaKey || event.altKey;
+    const known = [...key].length === 1 || /^(Enter|Escape|Delete|Backspace|Insert|PageUp|PageDown|Home|End|Arrow\w+|F\d+)$/.test(key);
+    if (!known || (inText && (!held || /^([acvxyzbiu ]|Delete|Backspace|Insert|Home|End|Arrow\w+)$/i.test(key)))) return;
+    // (In a web component that keeps what's in it to itself: maybe a field.)
+    if (inPage && !el.shadowRoot && el.openOrClosedShadowRoot) return;
+    const letter = !held && key.length === 1;
+    const step = {
+      action: "key", key: [...(letter ? [] : [heldKeys(event)].filter(Boolean)), key === " " ? "Space" : key].join("+"),
+      wait: waited, ...(inPage ? { target: anchorOf(el) } : {}),
+    };
+    // The text first: the page may take it away.
+    if (inPage && isTextField(el) && recordedValues.get(el) === null) recordField(el);
+    if (inPage && el === typedEditor) recordEditor();
+    if (key === "Enter") enterAt = Date.now();
+    if (letter || /^(Enter|Delete|Backspace)$/.test(key)) sendStep(step);
+    else setTimeout(() => recordingOn && event.defaultPrevented && sendStep(step));
+  }
+
+  function onRecordedKey(event) {
+    if (!event.isTrusted || /^(Control|Shift|Alt|AltGraph|Meta|OS)$/.test(event.key)) return;
+    beginAction();
+    const { key } = event;
+    if (key !== "Enter") settleEnter();
+    if (event.ctrlKey || event.metaKey || event.altKey || !/^(Arrow\w+|Home|End| |Enter|Escape)$/.test(key)) {
+      recordShortcut(event);
+      return;
+    }
+    const moves = /^(Arrow(Up|Down|Left|Right)|Home|End| )$/.test(key);
+    if (!moves && (event.repeat || (key !== "Enter" && key !== "Escape"))) return;
+    actedAt = Date.now();
+    const el = focusedElement();
+    const inPage = isKeyIn(el);
+    // (Space or Enter on a switch.)
+    const state = inPage && !isEditable(el) && !event.repeat ? stateAfter(el) : undefined;
+    if (moves) {
+      const step = { action: "key", wait: waited, ...(key === " " ? { state } : {}), key: `${event.shiftKey ? "shift+" : ""}${key === " " ? "Space" : key}` };
+      if (!inPage) {
+        // It scrolls the page, unless the page takes it (a game, slides).
+        setTimeout(() => recordingOn && event.defaultPrevented && sendStep(step));
+      } else if (choosesByKey(el, key)) {
+        if (isTextField(el)) recordField(el, true);
+        sendStep({ ...step, target: anchorOf(el) });
+      }
+      return;
+    }
+    const editor = inPage ? editorOf(el) : null;
+    if (key === "Enter" && inPage && (editor || el.localName === "textarea")) {
+      if (event.shiftKey) return; // a new line in the text
+      settleEnter();
+      const box = editor || el;
+      pendingEnter = {
+        el: box, target: anchorOf(box), before: editor ? editorText(box) : box.value, sensitive: isSensitiveField(box), wait: waited,
+        timer: setTimeout(settleEnter, ENTER_LOOK_MS),
+      };
+      return;
+    }
+    if (key === "Enter") enterAt = Date.now();
+    // The value first: Enter often sends the form before "change" comes.
+    if (inPage && key === "Enter") recordFilledIn(el);
+    if (inPage && el.matches?.("input, textarea, select")) recordField(el, true);
+    sendStep({ action: "key", key, wait: waited, ...(key === "Enter" ? { state } : {}), ...(inPage ? { target: anchorOf(el) } : {}) });
+  }
+
+  // Back or forward within an app: the page they lead to is the step. (Right
+  // after a click or a key, it's what that did: the page's own Back, say.)
+  function onRecordedPop(event) {
+    if (event.isTrusted && Date.now() - actedAt > PAGE_REACTS_MS) recordPlace();
+  }
+  const recordPlace = () => sendStep({ action: "navigate", url: location.href });
+
+  // The user answered a confirm or prompt (see lib/page-hooks.js): "ok",
+  // "cancel", or "text", which isn't told, and then what was asked. With
+  // nothing done in this page yet, the step that led here led to it.
+  function onRecordedAnswer(event) {
+    settleEnter();
+    if (typeof event.detail !== "string") return;
+    const [answer, ...question] = event.detail.split(":");
+    const said = { answer: answer.slice(0, 10), question: question.join(":").slice(0, 200), onNext: !reaction };
+    if (heldAnswers) heldAnswers.push(said);
+    else sendAnswer(said);
+  }
+  const sendAnswer = (said) => chrome.runtime.sendMessage({ type: "recordAnswer", ...said }).catch(() => {});
 
   function setRecording(on) {
     if (window !== window.top || on === recordingOn) return;
+    if (!on) recordEditor();
     recordingOn = on;
     const method = on ? "addEventListener" : "removeEventListener";
+    document[method]("pointerdown", onRecordedPress, true);
+    document[method]("pointerup", onRecordedRelease, true);
+    document[method]("drop", onRecordedDrop, true);
+    document[method]("pointerover", onRecordedPointing, true);
+    document[method]("scroll", onRecordedScroll, true);
+    document[method]("contextmenu", onRecordedMenu, true);
     document[method]("click", onRecordedClick, true);
     document[method]("dblclick", onRecordedDoubleClick, true);
     document[method]("change", onRecordedChange, true);
     document[method]("keydown", onRecordedKey, true);
+    document[method]("beforeinput", onRecordedBeforeInput, true);
+    document[method]("input", onRecordedInput, true);
+    document[method]("claude-mcp-answer", onRecordedAnswer, true);
+    window[method]("popstate", onRecordedPop, true);
+    window[method]("blur", onRecordedBlur, true);
+    window[method]("beforeunload", recordEditor, true); // (Enter, or a script, leaves the page at once)
+    if (on) {
+      recordedValues = new WeakMap();
+      fieldWaits = new WeakMap();
+      revealed = new WeakMap();
+      typedEditor = pressed = heldAtFirst = reaction = null;
+      watchChanges();
+      noteFrameUse();
+    }
   }
 
-  // A page loaded while its tab is being recorded goes on recording.
+  // A page loaded while its tab is being recorded goes on recording; if the
+  // user came back to it, that's a step.
+  function resumeRecording(cameBack) {
+    chrome.runtime.sendMessage({ type: "recordingState" }).then((resp) => {
+      setRecording(Boolean(resp?.recording));
+      if (resp?.recording && (cameBack || performance.getEntriesByType("navigation")[0]?.type === "back_forward")) recordPlace();
+    }, () => {});
+  }
   if (window === window.top) {
-    chrome.runtime.sendMessage({ type: "recordingState" }).then((resp) => resp?.recording && setRecording(true), () => {});
+    resumeRecording(false);
+    // (Kept by Firefox as it was, and shown again.)
+    window.addEventListener("pageshow", (event) => event.persisted && resumeRecording(true));
   }
 
   // --- Asking the user to act (request_user_action) ---
   // An outline around the element and a card with Claude's message and Done
   // and Can't buttons. The user acts with their own mouse and keyboard; the
-  // card only reports how it ended.
+  // card only reports how it ended. An element in a frame has its outline
+  // there (part: "outline"), and the card in the page, next to that frame
+  // (part: "card", near: the frame's id).
 
   let ask = null; // { id, host, raf, onClick }
+  // (Firefox can keep a page the user leaves as it is, to show it again.)
+  window.addEventListener("pagehide", () => endAsk());
 
   function endAsk(id) {
     if (!ask || (id && ask.id !== id)) return;
@@ -1877,9 +2585,9 @@
 
   function showAsk(msg) {
     endAsk();
-    const el = msg.ref ? resolveRef(msg.ref) : null;
+    const el = msg.ref ? resolveRef(msg.ref) : [...document.querySelectorAll("iframe, frame")].find((f) => msg.near && frameOf(f) === msg.near);
     if (msg.ref && !el?.isConnected) return { error: `Element ${msg.ref} is no longer on the page. Use read_page or find again.` };
-    el?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    el?.scrollIntoView({ block: msg.near ? "nearest" : "center", inline: "nearest", behavior: "instant" });
     const host = document.createElement("claude-mcp-ask");
     host.style.cssText =
       "all: initial !important; position: fixed !important; inset: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; display: block !important;";
@@ -1917,6 +2625,7 @@
     root.querySelector(".msg").textContent = String(msg.message || "");
     const ring = root.querySelector(".ring");
     const card = root.querySelector(".card");
+    card.hidden = msg.part === "outline";
     const answer = (outcome) => (event) => {
       if (event && !event.isTrusted) return;
       chrome.runtime.sendMessage({ type: "userAnswer", id: msg.id, outcome }).catch(() => {});
@@ -1931,11 +2640,12 @@
       };
       document.addEventListener("click", onClick, true);
     }
-    document.documentElement.appendChild(host);
+    putOnPage(host);
     ask = { id: msg.id, host, raf: 0, onClick };
     // Follows the element as the page scrolls or moves.
     const place = () => {
       if (ask?.host !== host) return;
+      putOnPage(host);
       const gap = 12;
       const width = card.offsetWidth;
       const height = card.offsetHeight;
@@ -1943,7 +2653,7 @@
       let top = window.innerHeight - height - 24;
       if (el?.isConnected) {
         const r = el.getBoundingClientRect();
-        ring.hidden = false;
+        ring.hidden = msg.part === "card";
         Object.assign(ring.style, { left: `${r.left - 6}px`, top: `${r.top - 6}px`, width: `${r.width + 6}px`, height: `${r.height + 6}px` });
         left = Math.min(Math.max(gap, r.left), window.innerWidth - width - gap);
         if (r.bottom + gap + height < window.innerHeight) top = r.bottom + gap + 6;
@@ -1982,6 +2692,11 @@
     // second's margin, so that what's done here is answered before then.
     if (typeof msg.deadline === "number" && Date.now() > msg.deadline - CONTENT_DEADLINE_MARGIN_MS) {
       sendResponse({ error: "expired" });
+      return;
+    }
+    const blocked = msg.blockedHosts && blockedHere(msg.blockedHosts);
+    if (blocked) {
+      sendResponse({ blocked });
       return;
     }
     if (msg.type === "released") {
@@ -2043,11 +2758,13 @@
     }
 
     if (msg.type === "setFormValue") {
+      const wait = waitedFor();
+      noteAction();
       // A field can refuse a value (a file input throws): say so, rather
       // than leaving the answer empty.
       let result;
       try {
-        result = setFormValue(msg.ref, msg.value);
+        result = setFormValue(msg.ref, msg.value, msg.playing);
       } catch (e) {
         result = { error: `${e?.name || "Error"}: ${e?.message || e}` };
       }
@@ -2055,7 +2772,7 @@
         try {
           const el = resolveRef(msg.ref);
           const field = el && (findInputInside(el) || el);
-          if (field) result = { ...result, anchor: anchorOf(field), ...(isSensitiveField(field) ? { sensitive: true } : {}) };
+          if (field) result = { ...result, anchor: anchorOf(field), wait, ...(isSensitiveField(field) ? { sensitive: true } : {}) };
         } catch {
           // (Only for profiles.)
         }
@@ -2065,7 +2782,7 @@
     }
 
     if (msg.type === "locateRef") {
-      sendResponse({ result: locateRef(msg.ref) });
+      sendResponse({ result: locateRef(msg.ref, msg.spot) });
       return true;
     }
 
@@ -2073,18 +2790,39 @@
     if (msg.type === "anchorOfFocus") {
       const el = focusedElement();
       const none = !el || el === document.body || el === document.documentElement;
-      sendResponse(none ? {} : { anchor: anchorOf(el), ...(isSensitiveField(el) ? { sensitive: true } : {}) });
+      sendResponse({ wait: waitedFor(), ...(none ? {} : { anchor: anchorOf(el), empty: typesAfresh(el), ...(isSensitiveField(el) ? { sensitive: true } : {}) }) });
       return true;
     }
     if (msg.type === "findAnchor") {
       waitForAnchor(msg.anchor, msg.waitMs).then(sendResponse, (e) => sendResponse(failure(e)));
       return true;
     }
+    // Whether the page has changed since the last action, or is a new one.
+    if (msg.type === "pageChanged") {
+      sendResponse({ changed: !reaction || (!msg.newPage && reaction.changedAt > 0) });
+      return true;
+    }
+    // Down a list (or the page) as far as the user had scrolled it.
+    if (msg.type === "scrollFor") {
+      const box = msg.anchor ? findByAnchor(msg.anchor) : document.scrollingElement;
+      box?.scrollTo({ top: msg.top, behavior: "instant" });
+      sendResponse({});
+      return true;
+    }
     if (msg.type === "focusRef") {
       const el = resolveRef(msg.ref);
       if (el?.isConnected) {
         el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-        focusForClick(findInputInside(el) || el);
+        const field = findInputInside(el) || el;
+        focusForClick(field);
+        // (afresh: what's typed next is all the field held then.)
+        if (msg.afresh && !typesAfresh(field)) {
+          if (!isTextField(field)) {
+            sendResponse({ error: "the editor already holds something, which this step's text would be added to" });
+            return true;
+          }
+          selectAll(field);
+        }
       }
       sendResponse({ focused: Boolean(el?.isConnected) });
       return true;
@@ -2170,11 +2908,17 @@
         }
         // What it is, to find it again (a profile Claude saves).
         let anchor = null;
+        let more = {};
         try {
-          if (window === window.top) anchor = anchorOf(target);
+          if (window === window.top) {
+            anchor = anchorOf(target);
+            const node = anchorElement(target);
+            more = { spot: spotIn(node, x, y), wait: waitedFor(), ...(presses === 1 && btn === 0 ? { state: stateAfter(node) } : {}) };
+          }
         } catch {
           // (Only for profiles: never in the way of the click.)
         }
+        noteAction();
         const newTab = watchForNewTabLink();
         let url;
         try {
@@ -2210,7 +2954,7 @@
         const meant = msg.ref ? resolveRef(msg.ref) : null;
         sendResponse({
           hit: describeElement(target),
-          ...(anchor ? { anchor } : {}),
+          ...(anchor ? { anchor, ...more } : {}),
           ...(tooltipCleared ? { tooltipCleared, reachedRef: !!meant?.contains(target) } : {}),
           ...(url ? { openInNewTab: url } : {}),
           ...(missed ? { missed: target.localName } : {}),
@@ -2300,6 +3044,8 @@
 
     if (msg.type === "dispatchKeyEvent") {
       const keyType = msg.eventType === "keyDown" ? "keydown" : "keyup";
+      if (keyType === "keydown") noteAction();
+      const sensitive = keyType === "keydown" && isSensitiveField(focusedElement());
       const notCanceled = dispatchKey(focusedElement(), keyType, msg, msg.modifiers);
       // keypress follows keydown for Enter and keys that type a character
       // (not with ctrl, alt or meta held), as in a browser.
@@ -2309,18 +3055,19 @@
         const charCode = msg.key === "Enter" ? 13 : msg.key.charCodeAt(0);
         allowed = dispatchKey(focusedElement(), "keypress", { ...msg, charCode }, msg.modifiers);
       }
-      sendResponse(keyType === "keydown" && allowed ? keyDefault(msg.key, msg.modifiers) : {});
+      sendResponse({ ...(keyType === "keydown" && allowed ? keyDefault(msg.key, msg.modifiers) : {}), ...(sensitive ? { sensitive } : {}) });
       return true;
     }
 
     // The end of a `type` action: the field gets one change event, as when
     // the user is done editing it.
     if (msg.type === "endTyping") {
+      const sensitive = isSensitiveField(lastTypedField);
       if (lastTypedField?.isConnected) lastTypedField.dispatchEvent(new Event("change", { bubbles: true }));
       // (What a field refused isn't for the next call to continue from.)
       if (lastTypedField) typedAhead.delete(lastTypedField);
       lastTypedField = null;
-      sendResponse({});
+      sendResponse(sensitive ? { sensitive } : {});
       return true;
     }
 
@@ -2331,7 +3078,9 @@
     // go on: Enter submitted a form, or the focus left the field.
     if (msg.type === "typeChar") {
       const { text, key } = msg;
+      noteAction();
       const field = focusedElement();
+      const sensitive = isSensitiveField(field); // (for profiles: the text goes there)
       let insert = true;
       if (key) {
         const modifiers = key.shift ? 8 : 0;
@@ -2365,7 +3114,7 @@
       }
       if (key) dispatchKey(focusedElement(), "keyup", key, key.shift ? 8 : 0);
       const left = text !== "\t" && isEditable(field) && !isEditable(focusedElement());
-      sendResponse({ inserted, submitted, left, handled: !inserted && !insert, editable: isEditable(focusedElement()) });
+      sendResponse({ inserted, submitted, left, handled: !inserted && !insert, editable: isEditable(focusedElement()), ...(sensitive ? { sensitive } : {}) });
       return true;
     }
 
@@ -2472,7 +3221,8 @@
           moveMouseTo(start, init(startX, startY, 0));
         }
         await sleep(50);
-        // Once pressed, the drag goes to its end (and the button up).
+        // Once pressed, the drag goes to its end (and the button up), unless
+        // it's stopped: then it goes back, for nothing to be dropped anywhere.
         if (speed) goOn(msg, since, 400);
         const pressed = pressMouse(start, init(startX, startY, 1, { detail: 1 }));
         await sleep(50);
@@ -2486,8 +3236,16 @@
         if (source) {
           dropped = await dragAndDrop(source, points, modifiers);
         } else if (speed) {
-          await travelTo(endX, endY, modifiers, speed, 1, timeFor(msg) - 300, Infinity);
-          await humanPause(speed, 40, 100);
+          try {
+            await travelTo(endX, endY, modifiers, speed, 1, timeFor(msg) - 300, since);
+            await humanPause(speed, 40, 100);
+            goOn(msg, since, -Infinity);
+          } catch (e) {
+            mouseAt = { x: startX, y: startY };
+            moveMouseTo(start, init(startX, startY, 1));
+            releaseMouse(start, init(startX, startY, 0, { detail: 1 }));
+            throw e;
+          }
         } else {
           for (const [mx, my] of points) {
             moveMouseTo(getEl(mx, my), init(mx, my, 1));

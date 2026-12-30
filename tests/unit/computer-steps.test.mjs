@@ -18,6 +18,7 @@ function world({ fit = 1 } = {}) {
     canActIn(id, request) { return ctx.controlled.has(id) || (request?.playbackTab === id && id !== undefined); },
     async focusAnchor() { return null; }, noteClaudeStep() {}, blockedSiteOf() { return null; },
     TOOLS_ON_BLOCKED_SITES: new Set(["navigate", "tabs_close_mcp", "tabs_release", "set_tab_focus"]),
+    TOOLS_AFTER_STOP: new Set(["tabs_close_mcp", "tabs_release", "set_tab_focus"]),
     blockedSitesReady: Promise.resolve(), takeStop: () => false,
     debugEvent() {},
     settingsFor: () => ({ humanize: false, humanize_speed: "natural" }),
@@ -53,7 +54,7 @@ function world({ fit = 1 } = {}) {
       return {};
     },
     typingPause: () => 0,
-    chrome: { scripting: { executeScript: async () => [{ result: { scrollX: 0, scrollY: 0 } }] }, runtime: { getURL: (p) => p } },
+    chrome: { scripting: { executeScript: async () => [{ result: { scrollX: 0, scrollY: 0 } }] }, runtime: { getURL: (p) => p }, tabs: { get: async (id) => ({ id, url: "https://a.example/" }) } },
     fetch: async () => { throw new Error("offline"); },
   });
   run(ctx, lib("keys.js"), "keys.js");
@@ -231,6 +232,7 @@ function tabWorld() {
     async addGifFrame(request, result) { log.push("addGifFrame"); ctx.framedWith = result; },
     // (Blocked sites and the Stop button.)
     TOOLS_ON_BLOCKED_SITES: new Set(["navigate", "tabs_close_mcp", "tabs_release", "set_tab_focus"]),
+    TOOLS_AFTER_STOP: new Set(["tabs_close_mcp", "tabs_release", "set_tab_focus"]),
     blockedSitesReady: Promise.resolve(), blockedSiteOf: () => null, takeStop: () => false, noteClaudeStep() {},
   });
   run(ctx, [

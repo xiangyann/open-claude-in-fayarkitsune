@@ -8,6 +8,8 @@
 // What still works in a tab showing a blocked site: leaving it, closing it,
 // giving it back, and showing it to the user.
 const TOOLS_ON_BLOCKED_SITES = new Set(["navigate", "tabs_close_mcp", "tabs_release", "set_tab_focus"]);
+// And in one where the user pressed Stop: not leaving the page.
+const TOOLS_AFTER_STOP = new Set(["tabs_close_mcp", "tabs_release", "set_tab_focus"]);
 const blockedSitesReady = loadBlockedSites();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[BLOCKED_SITES_KEY]) blockedSites = cleanBlockedSites(changes[BLOCKED_SITES_KEY].newValue);
@@ -17,10 +19,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // On the glow while Claude works in a tab (see content.js). Pressed, the calls
 // running in that tab stop where they are (like a cancel), and say the user
 // stopped them. Pressed while nothing runs there (the glow lingers a few
-// seconds), the next call in the tab is the one stopped.
+// seconds), the next call in the tab is the one stopped, however late it comes.
 
-const STOP_HOLD_MS = 30000;
-const stoppedTabs = new Map(); // tabId -> when Stop was pressed with nothing running there
+const stoppedTabs = new Set(); // where Stop was pressed with nothing running
 const userPlaybacks = new Map(); // tabId -> the request of a profile the user plays there (profiles.js)
 
 function stopTab(tabId) {
@@ -33,16 +34,14 @@ function stopTab(tabId) {
     running++;
   }
   if (running) stoppedTabs.delete(tabId);
-  else stoppedTabs.set(tabId, Date.now());
+  else stoppedTabs.add(tabId);
   debugEvent("tool", tabId, `the user pressed Stop${running ? "" : " (nothing was running)"}`);
   setGlow(tabId, "remove");
+  // Frames too: a mouse movement in one ends before pressing (see content.js).
+  if (running) chrome.tabs.sendMessage(tabId, { type: "released" }).catch(() => {});
 }
 
-function takeStop(tabId) {
-  const at = stoppedTabs.get(tabId);
-  stoppedTabs.delete(tabId);
-  return at !== undefined && Date.now() - at < STOP_HOLD_MS;
-}
+const takeStop = (tabId) => stoppedTabs.delete(tabId);
 
 function stoppedText(tabId, running) {
   const what = running
@@ -109,12 +108,20 @@ toolHandlers.wait_for = async function (args, control, request) {
   let first = null;
   let checks = 0;
   let lastFailure = "";
+  // The tab can go to a site the user blocked while this waits: it isn't read
+  // there, nor is anything a check may have found on it.
+  const onBlockedSite = async () => {
+    const blocked = blockedSiteOf((await chrome.tabs.get(tabId).catch(() => null))?.url);
+    return blocked && errorResult(blockedSiteText(blocked, tabId));
+  };
   for (;;) {
     const reason = stopReason(tabId, request);
     if (reason) {
       if (request.stoppedByUser) throw new Error(reason);
       return errorResult(`Error: ${reason}, after ${secondsSince(started)} s of waiting (${checks} checks).`);
     }
+    const no = await onBlockedSite();
+    if (no) return no;
     const checkEnd = Math.min(Date.now() + WAIT_CHECK_MS, request.deadline - 1000);
     let outcome;
     try {
@@ -125,6 +132,8 @@ toolHandlers.wait_for = async function (args, control, request) {
       outcome = { failed: errorText(e) };
     }
     checks++;
+    const noLonger = await onBlockedSite();
+    if (noLonger) return noLonger;
     if (outcome?.thrown !== undefined) {
       return errorResult(
         `Error: the check threw after ${secondsSince(started)} s (${checks} checks): ${redactErrorText(outcome.thrown)}. A check must not throw while there's nothing yet: use optional chaining (?.) and return nothing instead.`
@@ -179,6 +188,10 @@ toolHandlers.request_user_action = async function (args, control, request) {
   const { tabId } = args;
   const message = String(args.message ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (!message) return errorResult("Error: message is required: say what the user should do.");
+  // (A second one would take the first one's place in the page.)
+  if ([...pendingAsks.values()].some((ask) => ask.tabId === tabId)) {
+    return errorResult(`Error: the user is already being asked to do something in tab ${tabId}, by another call. Ask again once they've answered that.`);
+  }
   const seconds = clampNumber(args.timeout, ASK_DEFAULT_S, 5, WAIT_MAX_S);
   const started = Date.now();
   const end = Math.min(started + seconds * 1000, request.deadline - 2000);
@@ -197,21 +210,30 @@ toolHandlers.request_user_action = async function (args, control, request) {
   const removed = (removedId) => removedId === tabId && settle({ outcome: "closed" });
   chrome.tabs.onUpdated.addListener(updated);
   chrome.tabs.onRemoved.addListener(removed);
-  let shownUI = false;
+  const shownIn = []; // the frames that show the request (0: the page itself)
+  // Their turn: the page's dialogs are theirs to answer meanwhile, and on the
+  // page they went on to, for a while after.
+  usersTurn.set(tabId, Infinity);
+  let movedOn = false;
   try {
     // Where the user can see it: the tab selected, its window in front.
     await chrome.tabs.update(tabId, { active: true });
     await chrome.windows.update(control.tab.windowId, { focused: true }).catch(() => {});
-    // Their turn: the page's dialogs are theirs to answer meanwhile.
     await callPageHooks(tabId, { answerUntil: 0, report: false });
-    const resp = await sendContentMessage(
-      tabId,
-      { type: "askUser", id, ref: args.ref || null, message, endOnClick: Boolean(args.end_on_click) },
-      stepTimeout(request),
-      frameId
-    );
-    if (!resp || resp.error) return errorResult(`Error: ${String(resp?.error || "the page didn't show the request").replace(/\.$/, "")}.`);
-    shownUI = true;
+    // An element in a frame is outlined there, but the card is always in the
+    // page itself, next to that frame: a CAPTCHA's leaves no room for it.
+    const ask = { type: "askUser", id, ref: args.ref || null, message, endOnClick: Boolean(args.end_on_click) };
+    const parts = [[frameId, ask]];
+    if (frameId) {
+      const near = (await shownFrames(tabId)).find((f) => f.frameId === frameId)?.top;
+      parts[0][1] = { ...ask, part: "outline" };
+      parts.push([0, { ...ask, ref: null, endOnClick: false, part: "card", near }]);
+    }
+    for (const [frame, part] of parts) {
+      const resp = await sendContentMessage(tabId, part, stepTimeout(request), frame);
+      if (!resp || resp.error) return errorResult(`Error: ${String(resp?.error || "the page didn't show the request").replace(/\.$/, "")}.`);
+      shownIn.push(frame);
+    }
     debugEvent("tool", tabId, `waiting for the user${args.ref ? ` at ${args.ref}` : ""}`);
     // Until they answer, the page moves on, the time is up, or the call stops.
     const watch = (async () => {
@@ -219,6 +241,7 @@ toolHandlers.request_user_action = async function (args, control, request) {
       return { outcome: stopReason(tabId, request) ? "stopped" : "timeout" };
     })();
     const { outcome, url } = await Promise.race([answered, watch]);
+    movedOn = outcome === "navigated";
     const after = `after ${secondsSince(started)} s`;
     // Firefox says a tab is loading before it has the new address: wait a
     // moment for it.
@@ -251,8 +274,14 @@ toolHandlers.request_user_action = async function (args, control, request) {
     pendingAsks.delete(id);
     chrome.tabs.onUpdated.removeListener(updated);
     chrome.tabs.onRemoved.removeListener(removed);
-    if (shownUI) sendContentMessage(tabId, { type: "askUserDone", id }, 2000, frameId).catch(() => {});
+    for (const frame of shownIn) sendContentMessage(tabId, { type: "askUserDone", id }, 2000, frame).catch(() => {});
     // Dialogs are answered for Claude again, as before.
+    if (movedOn) {
+      usersTurn.set(tabId, Date.now() + SHARED_DIALOG_WINDOW_MS);
+      setTimeout(() => reconsiderTab(tabId), SHARED_DIALOG_WINDOW_MS + 100);
+    } else {
+      usersTurn.delete(tabId);
+    }
     const { kind } = await tabControl(tabId).catch(() => ({ kind: null }));
     if (kind) callPageHooks(tabId, { answerUntil: dialogDeadline(tabId, kind), report: false }).catch(() => {});
   }

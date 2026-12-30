@@ -10,6 +10,8 @@ const live = await startLive({
       <form action="/after"><label>Code <input name="code" id="code"></label><button id="go">Go on</button></form>
       <script>window.asked = []; setTimeout(() => { asked.push(1); }, 1);</script>`),
     "/after": html("After", "<p>After</p>"),
+    "/modal": html("Modal", `<dialog id="d"><p>Prove you're human</p><input id="captcha" aria-label="Captcha"></dialog>`),
+    "/statements": html("Statements", `<button id="open">Statement</button><script>document.getElementById("open").onclick = () => { location.href = URL.createObjectURL(new Blob(["<title>Statement</title><p>Balance 12345</p>"], { type: "text/html" })); };</script>`),
     "/work": html("Work", `<p id="n">0</p><textarea id="text" aria-label="text"></textarea>`),
   },
 });
@@ -69,8 +71,35 @@ await onCard(t.context, ".msg");
 await browser.clickOn(t.context, "#go");
 r = await call.done();
 check("a form the user sends ends it, with where the page went", /^The page started loading http[^ ]*\/after\?code=/.test(r.text), r.text);
+await browser.eval(t.context, "(history.back(), 1)");
+await until(() => browser.eval(t.context, `document.title === "Ask"`));
+check("... back on that page, the card isn't there anymore", await gone(t.context, ASK));
 r = await live.call("request_user_action", { tabId: t.id, message: "Look here", ref: "ref_999" });
 check("an element that isn't there: an error at once", r.error && r.ms < 3000, r.text);
+
+// A modal dialog of the page: everything outside it is out of reach.
+const m = await live.tab("/modal");
+const modal = (what) => browser.eval(m.context, `(d.${what}(), 1)`);
+call = live.start("request_user_action", { tabId: m.id, message: "Solve it" });
+await onCard(m.context, ".done");
+await modal("showModal");
+await sleep(400);
+await press(m.context, ASK, ".done");
+r = await call.done();
+check("a dialog opens over the page: Done can still be pressed", /^The user pressed Done/.test(r.text), r.text);
+call = live.start("request_user_action", { tabId: m.id, message: "Solve it" });
+await onCard(m.context, ".cant");
+await modal("close");
+await sleep(400);
+await press(m.context, ASK, ".cant");
+r = await call.done();
+check("... asked while it's open, and it closes: Can't too", /^The user pressed "Can't"/.test(r.text), r.text);
+await modal("showModal");
+call = live.start("wait_for", { tabId: m.id, text: "document.querySelector('#never')", timeout: 20 });
+await sleep(1000);
+await press(m.context, GLOW, ".stop");
+r = await call.done();
+check("... and Stop", r.error && /The user pressed Stop/.test(r.text), r.text);
 
 // ================================================================ the Stop button
 const w = await live.tab("/work");
@@ -92,6 +121,12 @@ await press(w.context, GLOW, ".stop");
 await sleep(300);
 r = await live.call("computer", { tabId: w.id, action: "type", text: "more" });
 check("Stop between two calls stops the next one, before it does anything", r.error && /so this wasn't done/.test(r.text) && await browser.eval(w.context, `document.getElementById("text").value.length`) === typed, r.text);
+
+await live.call("get_page_text", { tabId: w.id });
+await press(w.context, GLOW, ".stop");
+await sleep(300);
+r = await live.call("navigate", { tabId: w.id, url: `${live.origin}/after` });
+check("... and a navigate, which would take the page away", r.error && /so this wasn't done/.test(r.text) && await browser.eval(w.context, "document.title") === "Work", r.text);
 
 call = live.start("wait_for", { tabId: w.id, text: "document.querySelector('#never')", timeout: 60 });
 await sleep(1500);
@@ -115,9 +150,9 @@ await until(() => browser.eval(options, `document.querySelectorAll("#categories 
 check("the options page: nothing blocked to begin with", await browser.eval(options, `!document.querySelector("#categories input:checked") && document.getElementById("domains").value === ""`));
 await browser.clickOn(options, '#categories input[value="gambling"]');
 await browser.clickOn(options, "#domains");
-await browser.type(options, "https://www.LocalHost:80/x not/a/site!");
+await browser.type(options, "https://www.LocalHost:80/x no@site!");
 await browser.clickOn(options, "#save");
-check("Save: tidied up, and says what isn't a site", await until(() => browser.eval(options, `document.getElementById("domains").value === "localhost" && !document.getElementById("saved").hidden && document.getElementById("invalid").textContent.includes("not/a/site!")`)), await browser.eval(options, `document.getElementById("domains").value + " / " + document.getElementById("invalid").textContent`));
+check("Save: tidied up, and says what isn't a site", await until(() => browser.eval(options, `document.getElementById("domains").value === "localhost" && !document.getElementById("saved").hidden && document.getElementById("invalid").textContent.includes("no@site!")`)), await browser.eval(options, `document.getElementById("domains").value + " / " + document.getElementById("invalid").textContent`));
 r = await live.call("navigate", { tabId: w.id, url: `${live.other}/after` });
 check("Claude can't open a site on the user's list", r.error && /localhost is a site the user blocked/.test(r.text), r.text);
 r = await live.call("navigate", { tabId: w.id, url: "https://sports.bet365.com/" });
@@ -130,7 +165,20 @@ r = await live.call("computer", { tabId: w.id, action: "screenshot" });
 check("... or take a picture of it", r.error && !r.images.length, r.text);
 r = await live.call("navigate", { tabId: w.id, url: `${live.origin}/after` });
 check("... but can leave it", !r.error && !(await live.call("get_page_text", { tabId: w.id })).error, r.text);
-await browser.eval(options, `(document.getElementById("domains").value = "", document.getElementById("save").click(), 1)`);
+// What a blocked site makes itself is its own too.
+await browser.go(w.context, `${live.other}/statements`);
+await browser.eval(w.context, `(document.getElementById("open").click(), 1)`);
+await until(() => browser.eval(w.context, `document.title === "Statement"`));
+r = await live.call("get_page_text", { tabId: w.id });
+check("a document it made (blob:) is blocked too", r.error && /shows localhost, which is a site the user blocked/.test(r.text) && !/12345/.test(r.text), r.text);
+r = await live.call("computer", { tabId: w.id, action: "screenshot" });
+check("... also its picture", r.error && !r.images.length, r.text);
+const saveSites = (text) => browser.eval(options, `(document.getElementById("domains").value = ${JSON.stringify(text)}, document.getElementById("save").click(), 1)`);
+await saveSites("bücher.example\nnas");
+check("a name with other letters, or without a dot, can be blocked", await until(async () => same(await live.ext(`chrome.storage.local.get("blockedSites").then((s) => s.blockedSites.domains)`), ["xn--bcher-kva.example", "nas"])), show(await live.ext(`chrome.storage.local.get("blockedSites")`)));
+r = await live.call("navigate", { tabId: w.id, url: "https://bücher.example/" });
+check("... and Claude can't open it", r.error && /xn--bcher-kva\.example is a site the user blocked/.test(r.text), r.text);
+await saveSites("");
 await until(() => live.ext(`chrome.storage.local.get("blockedSites").then((s) => s.blockedSites.domains.length === 0)`));
 r = await live.call("navigate", { tabId: w.id, url: `${live.other}/after` });
 check("taken off the list, it works at once", !r.error, r.text);

@@ -29,6 +29,7 @@ function world({ frameId = 0, random = null, selectors = {}, body = el("body"), 
   const listeners = [];
   const ctx = context({
     WeakRef,
+    MutationObserver: class { observe() {} },
     location: { href: "https://example.com/page" },
     chrome: {
       runtime: {

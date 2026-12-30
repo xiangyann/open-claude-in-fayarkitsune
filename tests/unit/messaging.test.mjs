@@ -153,7 +153,7 @@ const reset = () => { w.calls.length = 0; };
   await w.settle(2001);
   await w.settle(2001);
   const frames = await p;
-  check("shownFrames: all levels, in top-page coordinates", same(frames, [{ frameId: 1, x: 100, y: 50 }, { frameId: 2, x: 0, y: 500 }, { frameId: 3, x: 110, y: 60 }, { frameId: 4, x: 111, y: 61 }, { frameId: 5, x: 112, y: 62 }]), show(frames));
+  check("shownFrames: all levels, in top-page coordinates", same(frames, [{ frameId: 1, x: 100, y: 50, top: 1 }, { frameId: 2, x: 0, y: 500, top: 2 }, { frameId: 3, x: 110, y: 60, top: 1 }, { frameId: 4, x: 111, y: 61, top: 1 }, { frameId: 5, x: 112, y: 62, top: 1 }]), show(frames));
   check("shownFrames: 4 levels of frames at most (frame 6 not listed), a stuck frame left out after 2 s", !frames.some((f) => f.frameId === 6));
   // A frame shownFrames lists (frame 5, 4 levels down: read_page / find show
   // its elements, with coordinates) can be reached by a click at a point.

@@ -25,7 +25,7 @@ export const html = (title, body) => `<!doctype html><html><head><meta charset="
 
 // pages: path -> the page's HTML, or (url, request, response) => HTML (or
 // nothing, when it answers itself).
-export async function startLive({ pages = {}, caps, onElicit, userScripts = false } = {}) {
+export async function startLive({ pages = {}, caps, onElicit, userScripts = false, prompts = false } = {}) {
   if (process.env.MY_FIREFOX) return startMine({ pages, caps });
   const site = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://site");
@@ -41,7 +41,7 @@ export async function startLive({ pages = {}, caps, onElicit, userScripts = fals
   const server = await startServer(home, { caps, onElicit });
   let browser;
   try {
-    browser = await startFirefox({ port: testPort(0) });
+    browser = await startFirefox({ port: testPort(0), prompts });
   } catch (err) {
     await server.stop();
     site.close();
@@ -158,4 +158,41 @@ export async function startLive({ pages = {}, caps, onElicit, userScripts = fals
     if (!await until(() => live.ext(`chrome.permissions.contains({ permissions: ["userScripts"] })`))) throw new Error("userScripts wasn't granted");
   }
   return live;
+}
+
+// The user's own tab, shared, to record profiles in with the popup and to
+// play them in.
+export async function startRecorder(live, path) {
+  const { browser } = live;
+  const mark = `${path}?user`;
+  const user = await browser.open(live.origin + mark);
+  const userId = await live.idOf(mark);
+  const popup = await live.popup(userId);
+  await popup.press("#share-tab");
+  await until(() => popup.shows("#shared"));
+  const profileOf = (name) => live.ext(`chrome.storage.local.get("profiles").then((s) => (s.profiles || []).find((p) => p.name === ${JSON.stringify(name)}))`);
+  return {
+    user, userId, popup, profileOf,
+    page: (expression) => browser.eval(user, expression),
+    info: () => popup.text("#record-info"),
+    // Records what `act` does on a page as the profile `name`: its steps, and
+    // what the popup said at the end.
+    async record(name, path, act) {
+      await browser.go(user, live.origin + path);
+      await until(async () => !await browser.eval(popup.context, `document.getElementById("start").disabled`));
+      await popup.press("#start");
+      await until(() => popup.shows("#record-on"));
+      await sleep(150);
+      await act();
+      await sleep(400);
+      await browser.eval(popup.context, `(document.getElementById("name").value = ${JSON.stringify(name)}, 1)`);
+      await popup.press("#save");
+      const said = await until(async () => await popup.shows("#record-idle") && popup.text("#record-message"));
+      const profile = await profileOf(name);
+      return { said, profile, steps: (profile?.steps || []).slice(1).map((s) => [s.action, s.target?.name || s.url?.replace(live.origin, "") || s.key, ...("value" in s ? [s.value] : []), ...(s.sensitive ? ["*"] : [])]) };
+    },
+    // Where a profile starts, for another state of the same page.
+    startAt: (name, path) => live.ext(`chrome.storage.local.get("profiles").then(({ profiles }) => { profiles.find((p) => p.name === ${JSON.stringify(name)}).steps[0].url = ${JSON.stringify(live.origin + path)}; return chrome.storage.local.set({ profiles }); }).then(() => 1)`),
+    play: (name, values) => live.call("record_profile", { action: "play", tabId: userId, name, ...(values ? { values } : {}) }),
+  };
 }

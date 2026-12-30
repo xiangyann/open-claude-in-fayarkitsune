@@ -6,7 +6,8 @@ const ask = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra })
 
 let state = null;
 let pendingDelete = null; // a profile whose Delete was pressed once
-let notice = null; // { text, error }: how an import or a Play went, until the next one
+let notice = null; // { text, error }: why a Play didn't start, until the next one
+let listed = null; // what the list of profiles was last made from
 
 function showMessage(el, text, error = false) {
   el.textContent = text;
@@ -49,9 +50,10 @@ function render() {
   $("start").disabled = !web || !usable || Boolean(playing);
   $("start").title = web ? notUsable : "Only web pages can be recorded.";
   if (recording) {
-    $("record-info").textContent = recording.paused
+    const info = recording.paused
       ? `${recording.here ? "Paused" : "Paused in another tab"}: the tab isn't shared with Claude anymore. ${recording.steps} step${recording.steps === 1 ? "" : "s"} so far.`
       : `${recording.here ? "Recording this tab" : "Recording another tab"}: ${recording.steps} step${recording.steps === 1 ? "" : "s"} so far.`;
+    $("record-info").textContent = [info, recording.note].filter(Boolean).join(" ");
   }
 
   $("playing").hidden = !playing;
@@ -59,6 +61,11 @@ function render() {
   const last = notice || (lastPlay && { text: lastPlay.text, error: !/^Played /.test(lastPlay.text) });
   showMessage($("last-play"), playing ? "" : last?.text || "", Boolean(last?.error));
 
+  // Made anew only when something in it changed: a button replaced while it's
+  // being pressed gets no click, and one with the focus loses it.
+  const shows = JSON.stringify([profiles, usable, Boolean(playing), Boolean(recording), tab?.id]);
+  if (shows === listed) return;
+  listed = shows;
   $("none").hidden = profiles.length > 0;
   const list = $("list");
   list.replaceChildren(...profiles.map((profile) => {
@@ -92,7 +99,7 @@ function render() {
     remove.addEventListener("click", async () => {
       if (pendingDelete !== profile.id) {
         pendingDelete = profile.id;
-        render();
+        for (const other of list.querySelectorAll(".danger")) other.textContent = other === remove ? "Sure? Delete" : "Delete";
         return;
       }
       pendingDelete = null;
@@ -148,7 +155,7 @@ $("save").addEventListener("click", async () => {
   }
   $("name").value = "";
   $("description").value = "";
-  showMessage($("record-message"), "Saved.");
+  showMessage($("record-message"), ["Saved.", resp?.note].filter(Boolean).join(" "));
   refresh();
 });
 
@@ -164,16 +171,10 @@ $("stop-playing").addEventListener("click", async () => {
 });
 
 $("export-all").addEventListener("click", () => exportProfiles(null, "profiles"));
-$("import").addEventListener("click", () => $("file").click());
-$("file").addEventListener("change", async () => {
-  const file = $("file").files[0];
-  $("file").value = "";
-  if (!file) return;
-  const resp = await ask("profiles:import", { json: await file.text() });
-  notice = resp?.error
-    ? { text: resp.error, error: true }
-    : { text: `Imported ${resp.added} profile${resp.added === 1 ? "" : "s"}${resp.skipped ? `; ${resp.skipped} skipped (a name already taken)` : ""}.`, error: false };
-  refresh();
+// (On the settings page: Firefox closes the popup when a file dialog opens.)
+$("import").addEventListener("click", async () => {
+  await chrome.tabs.create({ url: chrome.runtime.getURL("options.html#profiles") });
+  window.close();
 });
 
 $("settings").addEventListener("click", () => {

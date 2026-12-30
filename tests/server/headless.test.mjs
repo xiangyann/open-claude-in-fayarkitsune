@@ -141,6 +141,22 @@ await Promise.all([
     await T.stop();
   })(),
   (async () => {
+    // Its lock file, cut off by a power cut, or of another program by now.
+    const T = await setup({ state: { permission: "always", profile: "kept" } });
+    const lock = path.join(cfgDir(T.home), "headless", "in-use.json");
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    for (const damaged of ["", '{"pid":12', "null"]) {
+      fs.writeFileSync(lock, damaged);
+      const r = await T.call("start");
+      check(`a damaged lock file (${JSON.stringify(damaged)}) doesn't block the kept profile`, TRIED.test(allText(r)) && !/Another Claude session/.test(allText(r)) && !fs.existsSync(lock), allText(r));
+    }
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), what: "headless" }));
+    const r = await T.call("start");
+    check("one that another session holds does", failed(r) && /Another Claude session is using the kept profile/.test(allText(r)), allText(r));
+    fs.rmSync(lock);
+    await T.stop();
+  })(),
+  (async () => {
     const T = await setup({ state: { permission: "always" }, config: { firefox: "C:/nowhere/firefox.exe" } });
     const r = await T.call("start");
     check("a wrong path for Firefox in config.json is said", failed(r) && /config\.json/.test(allText(r)), allText(r));

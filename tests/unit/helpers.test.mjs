@@ -147,11 +147,23 @@ const textOf = (r) => r?.content?.[0]?.text;
 {
   const now = w.clock.now();
   check("dialogDeadline: Claude's own tab -> always", B.dialogDeadline(1, "own") === Number.MAX_SAFE_INTEGER);
-  B.workingTabs.set(3, 1);
-  check("dialogDeadline: shared tab with a call working -> now + 70 s", B.dialogDeadline(3, "shared") === now + 70000);
+  B.workingTabs.set(3, new Set([{ deadline: now + 20000 }, { deadline: now + 600000 }]));
+  check("dialogDeadline: shared tab with calls working -> the last one's deadline + 15 s", B.dialogDeadline(3, "shared") === now + 600000 + 15000);
   B.workingTabs.delete(3);
   B.lastWorkAt.set(3, now - 1000);
   check("dialogDeadline: shared tab after work -> last work + 15 s", B.dialogDeadline(3, "shared") === now - 1000 + 15000);
+  B.lastWorkAt.delete(3);
+  // The user's turn: while they do what Claude asked, or record a profile.
+  B.lastWorkAt.set(3, now);
+  B.workingTabs.set(4, new Set([{ deadline: now + 20000 }]));
+  for (const id of [3, 4]) vm.runInContext(`usersTurn.set(${id}, Infinity)`, w.ctx);
+  check("dialogDeadline: the user's turn -> theirs, in Claude's own tab too, also while a tool works", B.dialogDeadline(3, "shared") === 0 && B.dialogDeadline(3, "own") === 0 && B.dialogDeadline(4, "own") === 0);
+  vm.runInContext(`usersTurn.set(3, ${now - 1}); usersTurn.delete(4); recording = { tabId: 4, steps: [] }`, w.ctx);
+  check("dialogDeadline: ... until it's over", B.dialogDeadline(3, "shared") === now + 15000);
+  check("dialogDeadline: a tab being recorded, with a tool working -> as usual", B.dialogDeadline(4, "own") === Number.MAX_SAFE_INTEGER);
+  B.workingTabs.delete(4);
+  check("dialogDeadline: ... with none -> the user's", B.dialogDeadline(4, "own") === 0 && B.dialogDeadline(4, "shared") === 0);
+  vm.runInContext("recording = null", w.ctx);
   B.lastWorkAt.delete(3);
   check("dialogDeadline: shared tab never worked in -> 15000 (in the past)", B.dialogDeadline(3, "shared") === 15000);
 }

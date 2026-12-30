@@ -76,7 +76,7 @@ check("Play here: the form is filled in and sent again", await until(async () =>
 
 // ---------- played by Claude, with other values, on a page that changed ----------
 let r = await live.call("record_profile", { action: "list" });
-check("record_profile list: what it fills in and who recorded it", /"Send the form" \(recorded by the user, 8 steps, starts at 127\.0\.0\.1:\d+; values it fills in: "Zoë", "Oslo", "true", "L"\): Fills it in/.test(r.text), r.text);
+check("record_profile list: what it fills in and who recorded it", /"Send the form" \(recorded by the user, 8 steps, starts at 127\.0\.0\.1:\d+; values it fills in: "Zoë" \(Name\), "Oslo" \(City\), "true" \(News\), "L" \(Size\)\): Fills it in/.test(r.text), r.text);
 r = await live.call("record_profile", { action: "play", tabId: userId, name: "send THE form ", values: { Zoë: "Bea", L: "M" } });
 check("record_profile play: with other values", /^Played "Send the form": all 8 steps\./.test(r.text) && await thanks(user) === "Thanks Bea from Oslo, on news, size M", `${r.text} / ${await thanks(user)}`);
 await live.ext(`chrome.storage.local.get("profiles").then(({ profiles }) => { profiles[0].steps[0].url = "${live.origin}/form?wrap"; return chrome.storage.local.set({ profiles }); }).then(() => 1)`);
@@ -96,6 +96,7 @@ check("unshared while it records: paused, said so", await until(async () => /^Pa
 await browser.clickOn(user, "button");
 await until(() => thanks(user));
 await browser.go(user, `${live.origin}/login`);
+await sleep(500); // (Firefox tells of the page a moment later)
 await popup.press("#share-tab");
 await until(async () => /^Recording this tab/.test(await popup.text("#record-info")));
 await browser.clickOn(user, "#pw");
@@ -117,18 +118,21 @@ check("played by Claude: stops at the password, for the user", r.error && /needs
 // ================================================================ stopping, one gone, one that doesn't fit
 const make = (name, steps) => ({ name, by: "user", steps });
 const button = (n) => ({ action: "left_click", target: { role: "button", name: `Step ${n}`, tag: "button", css: "nothing" } });
+// Import is on the settings page (the popup closes when a file dialog opens).
+await live.ext(`chrome.tabs.create({ url: chrome.runtime.getURL("options.html#profiles"), active: false }).then(() => 1)`);
+const options = await browser.tabAt("options.html");
+await until(() => browser.eval(options, `document.readyState === "complete"`));
 // (As choosing a file in Import's dialog does.)
-const importFile = (text) => browser.eval(popup.context, `(() => { const data = new DataTransfer(); data.items.add(new File([${JSON.stringify(text)}], "profiles.json")); const input = document.getElementById("file"); input.files = data.files; input.dispatchEvent(new Event("change")); return 1; })()`);
+const imported = () => browser.eval(options, `document.getElementById("imported").textContent`);
+const importFile = (text) => browser.eval(options, `(() => { const data = new DataTransfer(); data.items.add(new File([${JSON.stringify(text)}], "profiles.json")); const input = document.getElementById("file"); input.files = data.files; input.dispatchEvent(new Event("change")); return 1; })()`);
 await importFile(JSON.stringify({ profiles: [
   make("Long", [{ action: "navigate", url: `${live.origin}/slow` }, button(1), button(2), button(9)]),
   make("Sign in", [{ action: "navigate", url: `${live.origin}/other` }]),
   { name: "Bad", steps: [{ action: "navigate", url: "javascript:alert(1)" }] },
 ] }));
-check("Import: adds what's new, skips a name already taken and what isn't a profile", await until(async () => (await popup.text("#last-play")) === "Imported 1 profile; 1 skipped (a name already taken)."), await popup.text("#last-play"));
-await sleep(1000); // (the popup looks again every 0.8 s)
-check("... and still says so a moment later", /^Imported 1/.test(await popup.text("#last-play")), await popup.text("#last-play"));
+check("Import: adds what's new, skips a name already taken and what isn't a profile", await until(async () => (await imported()) === "Imported 1 profile; 1 skipped (a name already taken)."), await imported());
 await importFile("not json");
-check("Import: a file that isn't one is refused", await until(async () => /isn't a profiles file/.test(await popup.text("#last-play"))), await popup.text("#last-play"));
+check("Import: a file that isn't one is refused", await until(async () => /isn't a profiles file/.test(await imported())), await imported());
 
 r = await live.call("record_profile", { action: "play", tabId: userId, name: "Long" });
 check("a step whose element isn't there: stops, says which and what's left", r.error && /^Stopped "Long" at step 4 of 4: no button "Step 9" on the page\. Steps 1 to 3 were done\./.test(r.text) && await browser.eval(user, `document.getElementById("count").textContent`) === "2", r.text);

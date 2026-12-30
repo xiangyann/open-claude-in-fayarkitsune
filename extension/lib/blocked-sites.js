@@ -5,6 +5,7 @@
 // globals.
 
 const BLOCKED_SITES_KEY = "blockedSites";
+const MAX_BLOCKED_SITES = 10000; // (the options page names those past it)
 
 // Common sites of each kind. A site is blocked with all its subdomains.
 const BLOCKED_CATEGORIES = {
@@ -42,12 +43,15 @@ const BLOCKED_CATEGORIES = {
 };
 
 // "https://www.Example.com:8080/x" → "example.com"; null if it isn't a site.
+// Other letters become what addresses have for them (bücher.de →
+// xn--bcher-kva.de), which is what blockedSiteOf compares with.
 function normalizeSite(entry) {
-  let text = String(entry ?? "").trim().toLowerCase();
-  if (!text) return null;
-  text = text.replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "");
-  text = text.replace(/^\*\./, "").replace(/^www\./, "").replace(/\.$/, "");
-  return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(text) || text === "localhost" ? text : null;
+  if (typeof entry !== "string") return null;
+  let text = entry.trim().toLowerCase();
+  text = text.replace(/^[a-z][a-z0-9+.-]*:\/\//, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "").replace(/^\*\./, "");
+  if (!text || text.includes("@") || !URL.canParse(`http://${text}`)) return null;
+  const host = new URL(`http://${text}`).hostname.replace(/\.$/, "").replace(/^www\.(?=.*\.|localhost$)/, "");
+  return /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(host) ? host : null;
 }
 
 // What's stored, as the background and the options page use it.
@@ -56,7 +60,7 @@ function cleanBlockedSites(stored) {
     ? [...new Set(stored.categories.filter((c) => typeof c === "string" && Object.hasOwn(BLOCKED_CATEGORIES, c)))]
     : [];
   const domains = Array.isArray(stored?.domains)
-    ? [...new Set(stored.domains.map(normalizeSite).filter(Boolean))].slice(0, 500)
+    ? [...new Set(stored.domains.map(normalizeSite).filter(Boolean))].slice(0, MAX_BLOCKED_SITES)
     : [];
   return { categories, domains };
 }
@@ -75,24 +79,40 @@ async function loadBlockedSites() {
   return blockedSites;
 }
 
+// The user's own site that a host is, or is under. (By lookup: a list can be
+// long, and every request a page makes is checked.)
+let ownSites = { of: null, set: null };
+function ownSiteCovering(host, domains) {
+  if (ownSites.of !== domains) ownSites = { of: domains, set: new Set(domains) };
+  const labels = host.split(".");
+  return labels.map((_, i) => labels.slice(i).join(".")).find((site) => ownSites.set.has(site));
+}
+
 // The rule that blocks a URL, { site, category? }, or null.
 function blockedSiteOf(url, settings = blockedSites) {
   let host;
   try {
-    const parsed = new URL(url);
+    let parsed = new URL(url);
+    // (A document the site made itself: blob:https://bank.example/…)
+    if (parsed.protocol === "blob:") parsed = new URL(parsed.origin);
     if (!/^(https?|wss?):$/.test(parsed.protocol)) return null;
     host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   } catch {
     return null;
   }
   const covers = (site) => host === site || host.endsWith(`.${site}`);
-  const own = settings.domains.find(covers);
+  const own = ownSiteCovering(host, settings.domains);
   if (own) return { site: own };
   for (const category of settings.categories) {
     const site = BLOCKED_CATEGORIES[category]?.domains.find(covers);
     if (site) return { site, category: BLOCKED_CATEGORIES[category].label };
   }
   return null;
+}
+
+// Every blocked site, for a frame to check itself (see content.js).
+function blockedHosts() {
+  return [...blockedSites.domains, ...blockedSites.categories.flatMap((category) => BLOCKED_CATEGORIES[category]?.domains || [])];
 }
 
 // What Claude is told when a tool meets a blocked site.

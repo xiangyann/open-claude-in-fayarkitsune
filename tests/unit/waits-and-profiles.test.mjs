@@ -91,6 +91,36 @@ async function world(opts = {}) {
   check("blocked: '*.corp.example' blocks its subdomains", isErr(m) && /corp\.example is a site the user blocked/.test(answerText(m)), answerText(m));
   m = await w.ask("navigate", { tabId: 1, url: "https://notbank.example/" });
   check("blocked: a name that only ends the same (notbank.example) isn't blocked", !/blocked for Claude/.test(answerText(m)), answerText(m));
+  // A link that opens a new tab; a frame on another page.
+  const link = await w.ctx.openLinkInNewTab(1, "own", "https://pay.bank.example/confirm?x=1").then(() => null, (err) => err);
+  check("blocked: a link to one isn't opened in a new tab", /^the link wasn't opened: bank\.example is a site the user blocked/.test(link?.message) && !w.calls.some((c) => c[0] === "tabs.create"), link?.message);
+  const sentTo = (frame) => w.calls.findLast((c) => c[0] === "tabs.sendMessage" && c[3]?.frameId === frame)?.[2];
+  w.page((tabId, msg, { frameId }) => (frameId ? { blocked: "paypal.com" } : undefined));
+  const inFrame = await w.bg.sendContentMessage(1, { type: "x" }, 2000, 3).then(() => null, (err) => err);
+  check("blocked: a frame is given the list, and its refusal says which site", sentTo(3).blockedHosts.includes("bank.example") && sentTo(3).blockedHosts.includes("paypal.com") && inFrame?.notDone && /^that's in a frame: paypal\.com is a site the user blocked for Claude \(blocked category/.test(inFrame.message), inFrame?.message);
+  await w.bg.sendContentMessage(1, { type: "x" }, 2000);
+  check("blocked: ...the page itself isn't", !("blockedHosts" in sentTo(0)));
+  w.bg.keyFrames.set(1, 3);
+  m = await w.ask("computer", { tabId: 1, action: "type", text: "hi" });
+  check("blocked: keys for a frame that shows one don't go to the page instead", isErr(m) && /in a frame: paypal\.com/.test(answerText(m)) && !w.sentToPage("typeChar").length, answerText(m));
+  w.bg.keyFrames.delete(1);
+  w.page(() => ({}));
+  w.handlers.pageHooks = () => ({ logs: [{ id: "a", level: "log", text: "mine", url: "https://example.com/", timestamp: 1 }, { id: "b", level: "log", text: "secret", url: "https://bank.example/", timestamp: 2 }] });
+  w.tabs.get(1).url = "https://example.com/";
+  m = await w.ask("read_console_messages", { tabId: 1 });
+  const framed = (url, extra) => w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId: 1, url, method: "GET", type: "xmlhttprequest", requestId: url, ...extra });
+  framed("https://example.com/api/mine", { documentUrl: "https://example.com/" });
+  framed("https://cdn.example.net/of-the-bank", { documentUrl: "https://bank.example/widget" });
+  framed("https://bank.example/widget", { documentUrl: "https://example.com/" });
+  const net = await w.ask("read_network_requests", { tabId: 1 });
+  check("blocked: requests to one, and those of a frame that shows one, aren't listed", /api\/mine/.test(answerText(net)) && !/bank/.test(answerText(net)), answerText(net));
+  const logs = w.handlers.pageHooks;
+  w.handlers.pageHooks = (opts) => ({ dialogs: opts.report === false || opts.subframes ? [] : [{ type: "alert", message: "Mine", answer: "OK", url: "https://example.com/" }, { type: "alert", message: "Balance: 1234", answer: "OK", url: "https://bank.example/widget" }], dropped: 0 });
+  const spoke = await w.ask("computer", { tabId: 1, action: "wait", duration: 0 }, 3000);
+  check("blocked: nor what a dialog in such a frame says", /alert "Mine"/.test(answerText(spoke)) && !/Balance/.test(answerText(spoke)), answerText(spoke));
+  w.handlers.pageHooks = logs;
+  check("blocked: a frame's console messages are left out", /mine/.test(answerText(m)) && !/secret/.test(answerText(m)), answerText(m));
+  w.handlers.pageHooks = () => ({ dialogs: [], dropped: 0 });
   // The options page saves a new list: the background follows.
   w.ctx.chrome.storage.onChanged.emit({ blockedSites: { newValue: { categories: [], domains: [] } } }, "local");
   w.tabs.get(1).url = "https://online.bank.example/accounts";
@@ -115,7 +145,10 @@ async function world(opts = {}) {
   await w.message({ type: "userStop" }, w.fromPage(1));
   await w.settle(31000);
   m = await w.ask("get_page_text", { tabId: 1 });
-  check("Stop, nothing running: forgotten after 30 s", !/pressed Stop/.test(answerText(m)), answerText(m));
+  check("Stop, nothing running: the next call is refused however late it comes", /pressed Stop/.test(answerText(m)), answerText(m));
+  await w.message({ type: "userStop" }, w.fromPage(1));
+  m = await w.ask("navigate", { tabId: 1, url: "https://elsewhere.example/" });
+  check("Stop, nothing running: a navigate doesn't take the page away", /^The user pressed Stop in tab 1, so this wasn't done/.test(answerText(m)) && w.tabs.get(1).url !== "https://elsewhere.example/", answerText(m));
   await w.message({ type: "userStop" }, w.fromPage(1, 5));
   await w.message({ type: "userStop" }, { frameId: 0, url: "https://x/" });
   m = await w.ask("get_page_text", { tabId: 1 });
@@ -124,7 +157,8 @@ async function world(opts = {}) {
   m = await w.ask("tabs_release", { tabId: 1 });
   check("Stop: giving the tab back still works after Stop", !/pressed Stop/.test(answerText(m)), answerText(m));
   w.own(1);
-  await w.settle(31000);
+  m = await w.ask("get_page_text", { tabId: 1 });
+  check("Stop: ... and if it stays Claude's, the next call is still refused", /pressed Stop/.test(answerText(m)), answerText(m));
   // Running: wait_for stops at once, the answer says the user stopped it.
   w.ctx.runJavascript = async () => ({ ok: { undefined: true } });
   const c = w.call("wait_for", { tabId: 1, text: "x", timeout: 300 }, { timeLeft: 315000 });
@@ -135,6 +169,7 @@ async function world(opts = {}) {
   check("Stop, running: the wait ends at once", !!c.answer(), "no answer");
   check("Stop, running: says the user stopped it in the middle", /^The user pressed Stop in tab 1 while this was running, so it stopped there; part of it may have been done\./.test(answerText(c.answer())), answerText(c.answer()));
   check("Stop, running: an error result", c.answer()?.result?.isError === true, show(c.answer()));
+  check("Stop, running: the bar with its Stop button stays away", w.sentToPage("glow").at(-1)[2].mode === "remove", show(w.sentToPage("glow").slice(-3).map((k) => k[2])));
   m = await w.ask("get_page_text", { tabId: 1 });
   check("Stop, running: the next call isn't refused too", !/pressed Stop/.test(answerText(m)), answerText(m));
   // A call in another tab isn't stopped.
@@ -233,6 +268,20 @@ async function world(opts = {}) {
   check("emptyOutcome: \"0\", \" \", [0], {a:null}, true, -1, \"NaN\", [[]] are something", fulls.every((f) => !E(f)), show(fulls.filter(E)));
 }
 
+// ---------------------------------------------------------------- wait_for: going to a blocked site
+{
+  const w = await world({ local: { blockedSites: { domains: ["bank.example"] } } });
+  let runs = 0;
+  w.ctx.runJavascript = async () => {
+    // (It gets there while the third check runs.)
+    if (++runs === 3) w.tabs.get(1).url = "https://bank.example/balance";
+    return runs < 3 ? { ok: { undefined: true } } : { ok: { value: "secret balance" } };
+  };
+  const c = w.call("wait_for", { tabId: 1, text: "x" }, { timeLeft: 135000 });
+  await w.settle(6000);
+  check("wait_for: ends on a blocked site, without what it found there", isErr(c.answer()) && /Tab 1 shows bank\.example, which is a site the user blocked/.test(answerText(c.answer())) && !/secret/.test(answerText(c.answer())) && runs === 3, `${answerText(c.answer())} (${runs} checks)`);
+}
+
 // ================================================================ request_user_action
 {
   const w = await world();
@@ -268,6 +317,8 @@ async function world(opts = {}) {
 
   c = w.call("request_user_action", { tabId: 1, message: "Sign in" }, { timeLeft: 315000 });
   await w.settle(100);
+  const second = await w.ask("request_user_action", { tabId: 1, message: "Pay" }, 100, { session: "other", timeLeft: 315000 });
+  check("ask: a second one in the tab is refused, and leaves the first alone", isErr(second) && /already being asked to do something in tab 1/.test(answerText(second)) && asked.message === "Sign in" && !c.answer(), answerText(second));
   await w.message({ type: "userAnswer", id: asked.id, outcome: "cant" }, w.fromPage(1));
   await w.settle(50);
   check("ask: Can't -> ask the user in the conversation", /^The user pressed "Can't" after 0 s: they couldn't or didn't want to do it\./.test(answerText(c.answer())), answerText(c.answer()));
@@ -277,6 +328,9 @@ async function world(opts = {}) {
   await w.settle(100);
   w.ctx.chrome.tabs.onUpdated.emit(1, { status: "loading", url: "https://example.com/home" }, { id: 1, url: "https://example.com/home" });
   await w.settle(50);
+  check("ask: ... the new page's dialogs are the user's for a while, then as before", w.bg.dialogDeadline(1, "own") === 0);
+  await w.settle(16000);
+  check("ask: ... (as before)", w.bg.dialogDeadline(1, "own") > 0 && hooks.at(-1)?.answerUntil > 0, show(hooks.at(-1)));
   check("ask: the page loading something else ends it, with the URL", /^The page started loading https:\/\/example\.com\/home after 0 s, while the user was acting/.test(answerText(c.answer())), answerText(c.answer()));
 
   c = w.call("request_user_action", { tabId: 1, message: "Solve it", timeout: 30 }, { timeLeft: 315000 });
@@ -291,7 +345,22 @@ async function world(opts = {}) {
   await w.settle(100);
   await w.message({ type: "userStop" }, w.fromPage(1));
   await w.settle(50);
+  check("stop: every frame is told, to end a mouse movement there", w.calls.some((k) => k[0] === "tabs.sendMessage" && k[1] === 1 && k[2].type === "released" && k[3] === undefined));
   check("ask: the user pressing Stop ends it as stopped", /^The user pressed Stop in tab 1 while this was running/.test(answerText(c.answer())), answerText(c.answer()));
+
+  // In a frame (3, inside frame 2 of the page).
+  const parts = [];
+  w.page((tabId, msg, { frameId }) => {
+    if (msg.type === "listFrames") return { result: { 0: [{ frameId: 2, x: 0, y: 0 }], 2: [{ frameId: 3, x: 0, y: 0 }] }[frameId] || [] };
+    if (msg.type === "askUser") parts.push([frameId, msg.part, msg.ref, msg.near ?? null]);
+  });
+  c = w.call("request_user_action", { tabId: 1, message: "Solve it", ref: "ref_f3_ab_1", end_on_click: true }, { timeLeft: 315000 });
+  await w.settle(100);
+  check("ask: an element in a frame is outlined there; the card is in the page, by that frame", same(parts, [[3, "outline", "ref_f3_ab_1", null], [0, "card", null, 2]]), show(parts));
+  const before = w.sentToPage("askUserDone").length;
+  await w.message({ type: "userAnswer", id: w.sentToPage("askUser").at(-1)[2].id, outcome: "done" }, w.fromPage(1));
+  await w.settle(50);
+  check("ask: ...both are taken down", /^The user pressed Done/.test(answerText(c.answer())) && same(w.sentToPage("askUserDone").slice(before).map((k) => k[3].frameId), [3, 0]), answerText(c.answer()));
 
   let m = await w.ask("request_user_action", { tabId: 1, message: "   " });
   check("ask: no message -> refused", isErr(m) && /message is required/.test(answerText(m)), answerText(m));
@@ -312,7 +381,7 @@ async function world(opts = {}) {
   m = await w.ask("record_profile", { action: "save", tabId: 1, name: "Nothing" });
   check("save: nothing done yet -> refused", isErr(m) && /nothing to save/.test(answerText(m)), answerText(m));
 
-  const note = (step, session = "sess") => w.ctx.noteClaudeStep(1, { session, profileStep: step });
+  const note = (step, session = "sess", rest = {}) => w.ctx.noteClaudeStep(1, { session, profileStep: step, ...rest }, w.tabs.get(1).url);
   w.tabs.get(1).url = "https://shop.example/search";
   note({ action: "left_click", target: anchor("Old") });
   note({ action: "navigate", url: "https://shop.example/" });
@@ -340,6 +409,26 @@ async function world(opts = {}) {
   m = await w.ask("record_profile", { action: "save", tabId: 1, name: "Edit page" }, 50, { session: "s2" });
   check("save: no navigate -> starts by going to the page it was on", same(w.local.data.profiles.at(-1)?.steps.map((s) => s.url || s.action), ["https://wiki.example/page", "left_click"]), show(w.local.data.profiles.at(-1)));
 
+  // What's left out is said: actions in frames, and what's older than is kept.
+  note(null, "s3", { frameStep: true });
+  await w.settle(20);
+  m = await w.ask("record_profile", { action: "save", tabId: 1, name: "F" }, 50, { session: "s3" });
+  check("save: only actions in frames -> refused, saying so", isErr(m) && /nothing to save.*1 of your actions was inside a frame/.test(answerText(m)), answerText(m));
+  note({ action: "left_click", target: anchor("Edit") }, "s3");
+  await w.settle(20);
+  m = await w.ask("record_profile", { action: "save", tabId: 1, name: "F" }, 50, { session: "s3" });
+  check("save: some in frames -> saved without them, saying so", /^Saved the profile "F" \(2 steps\)[^]*It's incomplete: 1 of your actions was inside a frame/.test(answerText(m)), answerText(m));
+  for (let i = 0; i < 199; i++) note({ action: "left_click", target: anchor(`B${i}`) }, "s4");
+  await w.settle(20);
+  m = await w.ask("record_profile", { action: "save", tabId: 1, name: "Full" }, 50, { session: "s4" });
+  check("save: 199 actions and the start page are kept", w.local.data.profiles.at(-1).steps.length === 200 && w.local.data.profiles.at(-1).steps.at(-1).target.name === "B198", show(w.local.data.profiles.at(-1).steps.length));
+  note({ action: "left_click", target: anchor("Last") }, "s4");
+  await w.settle(20);
+  m = await w.ask("record_profile", { action: "save", tabId: 1, name: "Full" }, 50, { session: "s4" });
+  check("save: more -> says the beginning is missing", /It's incomplete: Only your last 199 actions in the tab are remembered, so the beginning is missing\./.test(answerText(m)), answerText(m));
+  w.local.data.profiles.splice(-2);
+  note({ action: "left_click", target: anchor("Edit", { role: "link", tag: "a" }) }, "s2");
+
   // A user's profile of the same name isn't replaced by Claude's.
   w.local.data.profiles.push({ id: "u1", name: "Mine", by: "user", created: 1, steps: [{ action: "navigate", url: "https://a.example/" }, { action: "left_click", target: anchor("Go", { role: "button", tag: "button" }) }] });
   m = await w.ask("record_profile", { action: "save", tabId: 1, name: "MINE" }, 50, { session: "s2" });
@@ -348,7 +437,7 @@ async function world(opts = {}) {
   check("save: no name -> refused", isErr(m) && /name is required/.test(answerText(m)), answerText(m));
 
   m = await w.ask("record_profile", { action: "list" });
-  check("list: each with author, steps, start, values, and a note for passwords", /- "search SOCKS" \(saved by Claude, 4 steps, starts at shop\.example; values it fills in: "socks"; needs the user for a password or code\): Searches the shop/.test(answerText(m)) && /- "Mine" \(recorded by the user, 2 steps, starts at a\.example\)/.test(answerText(m)), answerText(m));
+  check("list: each with author, steps, start, values, and a note for passwords", /- "search SOCKS" \(saved by Claude, 4 steps, starts at shop\.example; values it fills in: "socks" \(Query\); needs the user for a password, code, file or the like\): Searches the shop/.test(answerText(m)) && /- "Mine" \(recorded by the user, 2 steps, starts at a\.example\)/.test(answerText(m)), answerText(m));
 
   // Play: elements found again by anchor, values replaced, sensitive steps stop it.
   const found = [];
@@ -375,9 +464,63 @@ async function world(opts = {}) {
   m = await w.ask("record_profile", { action: "play", tabId: 1, name: "search socks", values: { socks: "shoes" } }, 4000);
   check("play: steps run in order; values replaced; keys go to the step's field", same(set, [["navigate", "https://shop.example/"], ["ref_ab_1", "shoes"], ["computer", "key", "Enter"]]), show(set));
   check("play: stops at the password step, saying the user must do it", isErr(m) && /^Stopped "search SOCKS" at step 4 of 4: this step needs the user's own input \(fill in textbox "Password" \(the user's own input\)\), which profiles don't keep\. Steps 1 to 3 were done\. Ask the user to do this step themselves \(request_user_action/.test(answerText(m)), answerText(m));
-  check("play: what it did isn't noted as Claude's own steps", !(w.p.claudeSteps.get(1) || []).some((e) => e.step.value === "shoes"));
+  check("play: what it did isn't noted as Claude's own steps", !(w.p.claudeSteps.get(1) || []).some((e) => e.step?.value === "shoes"));
+  set.length = 0;
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "search socks", values: { sock: "shoes" } }, 4000);
+  check("play: a value that names none of its own: nothing is played", isErr(m) && /^Error: nothing was played: "sock" in values.*Name them exactly like this: "socks"\./.test(answerText(m)) && !set.length, answerText(m));
+  const { computer } = w.bg.toolHandlers;
+  w.bg.toolHandlers.computer = async () => { throw new Error("The page didn't respond within 20 s."); };
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "search socks" }, 4000);
+  check("play: a step that throws: says how far it got", isErr(m) && /^Stopped "search SOCKS" at step 3 of 4: The page didn't respond within 20 s\. Steps 1 to 2 were done\./.test(answerText(m)), answerText(m));
+  w.bg.toolHandlers.computer = computer;
   m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Nope" });
   check("play: an unknown name lists the names", isErr(m) && /there's no profile called "Nope"\. The profiles: "search SOCKS", "Edit page", "Mine"\./.test(answerText(m)), answerText(m));
+
+  // The page's questions while one is played, and steps that fell short.
+  const flow = { id: "q1", name: "Ask", by: "user", created: 1, steps: [{ action: "left_click", target: anchor("Delete"), answers: ["ok"], questions: ["Sure?"] }, { action: "left_click", target: anchor("Next"), modifiers: "ctrl" }] };
+  w.local.data.profiles.push(flow);
+  const hooked = [];
+  let dialogs = [];
+  w.handlers.pageHooks = (opts) => {
+    hooked.push(opts);
+    return { dialogs: opts.report === false || opts.subframes ? [] : dialogs.splice(0), dropped: 0, waiting: 0 };
+  };
+  const clicked = [];
+  let short = null;
+  w.bg.toolHandlers.computer = async (args, control, request) => {
+    clicked.push([args.action, args.modifiers]);
+    if (short) request.fellShort = short;
+    else if (clicked.length === 1) dialogs = [{ type: "confirm", message: "Sure?", answer: "OK" }];
+    return { content: [{ type: "text", text: "ok" }] };
+  };
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Ask" }, 4000);
+  const armed = hooked.filter((h) => "nextAnswer" in h).map((h) => h.nextAnswer);
+  check("play: the recorded answer is given to that step's question only", same(armed, [[{ accept: true, promptText: null, question: "Sure?" }], null]) && /^Played "Ask": all 2 steps\.\n*[^]*confirm "Sure\?": answered OK/.test(answerText(m)), `${show(armed)} ${answerText(m)}`);
+  check("play: a click's modifiers are held", same(clicked, [["left_click", undefined], ["left_click", "ctrl"]]), show(clicked));
+  dialogs = [];
+  clicked.length = 0;
+  w.bg.toolHandlers.computer = async () => {
+    dialogs = [{ type: "confirm", message: "Really? token=abcdefghijklmnop1234", answer: "Cancel" }];
+    clicked.push(1);
+    return { content: [{ type: "text", text: "ok" }] };
+  };
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Ask" }, 4000);
+  check("play: a question it has no answer for stops it, quoted", isErr(m) && clicked.length === 1 && /at step 1 of 2: the page asked "Really\? /.test(answerText(m)), answerText(m));
+  w.bg.toolHandlers.computer = async (args, control, request) => {
+    request.fellShort = "<div> is on top of it and got the click instead";
+    return { content: [{ type: "text", text: "Clicked" }] };
+  };
+  dialogs = [];
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Ask" }, 4000);
+  check("play: a step that didn't do what it should stops it", isErr(m) && /at step 1 of 2: <div> is on top of it and got the click instead\. No step was done/.test(answerText(m)), answerText(m));
+  flow.steps[0].answers = ["text"];
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Ask" }, 4000);
+  check("play: a question the user answered with a text of their own is left to them", isErr(m) && /at step 1 of 2: this step needs the user's own input/.test(answerText(m)), answerText(m));
+  flow.steps[0] = { action: "fill", target: anchor("Text"), tooLong: true };
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Ask" }, 4000);
+  check("play: stops at a text too long to keep", isErr(m) && /at step 1 of 2: this step's text is too long to be kept/.test(answerText(m)), answerText(m));
+  w.local.data.profiles.pop();
+  w.bg.toolHandlers.computer = computer;
 
   w.page((tabId, msg) => (msg.type === "findAnchor" ? { error: `no button "Go" on the page` } : undefined));
   m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Mine" }, 8000);
@@ -396,6 +539,29 @@ async function world(opts = {}) {
 
   m = await w.ask("record_profile", { action: "dance", tabId: 1 });
   check("record_profile: an unknown action -> refused", isErr(m), answerText(m));
+}
+
+// ---------------------------------------------------------------- a code entered with keys
+{
+  const w = await world();
+  const box = { role: "textbox", name: "Code", tag: "input", css: "#otp" };
+  let focus = { anchor: box, sensitive: true };
+  w.page((tabId, msg) => (msg.type === "anchorOfFocus" ? focus : msg.type === "dispatchKeyEvent" ? {} : undefined));
+  const last = () => w.p.claudeSteps.get(1)?.at(-1)?.step;
+  await w.ask("computer", { tabId: 1, action: "key", text: "4 8 1 5" }, 3000);
+  check("key: into a password or code field: the step doesn't hold them", same(last(), { action: "type", target: box, sensitive: true }) && !/4 8 1 5/.test(show(w.session.data.claudeSteps)), show(last()));
+  await w.ask("computer", { tabId: 1, action: "key", text: "shift+Tab Enter" }, 3000);
+  check("key: ...Tab, Enter and Escape are kept", same(last(), { action: "key", key: "shift+Tab Enter", target: box }), show(last()));
+  focus = { anchor: box };
+  await w.ask("computer", { tabId: 1, action: "key", text: "a b" }, 3000);
+  check("key: ...and any in another field", last()?.key === "a b", show(last()));
+  // Typed on from an ordinary field into a password.
+  let typed = 0;
+  w.page((tabId, msg) => (msg.type === "typeChar" ? { inserted: true, editable: true, ...(++typed > 4 ? { sensitive: true } : {}) } : msg.type === "dispatchKeyEvent" && msg.key === "z" ? { sensitive: true } : undefined));
+  await w.ask("computer", { tabId: 1, action: "type", text: "Ann\tpw" }, 5000);
+  check("type: on into a password with a Tab: the step doesn't hold the text", same(last(), { action: "type", target: box, sensitive: true }) && !/tpw/.test(show(w.session.data.claudeSteps)), show(last()));
+  await w.ask("computer", { tabId: 1, action: "key", text: "a Tab z" }, 3000);
+  check("key: ... nor the keys", same(last(), { action: "type", target: box, sensitive: true }), show(last()));
 }
 
 // ================================================================ the recorder and the popup
@@ -420,33 +586,62 @@ async function world(opts = {}) {
   r = await w.message({ type: "recordingState" }, w.fromPage(2));
   check("record: ...and one in another tab that it isn't", r?.recording === false, show(r));
 
-  const step = (s, tab = 1, frame = 0) => w.message({ type: "recordStep", step: s }, w.fromPage(tab, frame));
-  await step({ action: "left_click", target: a("#one") });
-  await step({ action: "left_click", target: a("#one") });
+  const step = (s, tab = 1, frame = 0, clicks = 1) => w.message({ type: "recordStep", step: s, clicks }, w.fromPage(tab, frame));
+  // Firefox loads a page for `by` (a page's address), or for the user.
+  const load = (tabId, url, by) => {
+    w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId, url, type: "main_frame", requestId: url, ...(by ? { originUrl: by } : {}) });
+    w.ctx.chrome.tabs.onUpdated.emit(tabId, { url }, {});
+  };
+  const click = (css, clicks) => step({ action: "left_click", target: a(css) }, 1, 0, clicks);
+  // One click, then a double-click; four in a row; two on different elements.
+  await click("#one", 1);
+  await click("#one", 1);
+  await click("#one", 2);
   await step({ action: "double_click", target: a("#one") });
+  for (const n of [1, 2]) await click("#plus", n);
+  await step({ action: "double_click", target: a("#plus") });
+  for (const n of [3, 4]) await click("#plus", n);
+  await click("#x", 1);
+  await click("#y", 2);
+  await step({ action: "double_click", target: a("#y") });
   await step({ action: "fill", target: a("#q", { role: "textbox", tag: "input" }), value: "a" });
   await step({ action: "fill", target: a("#q", { role: "textbox", tag: "input" }), value: "ab" });
   await step({ action: "left_click", target: a("#two") }, 2);
   await step({ action: "left_click", target: a("#three") }, 1, 4);
   await step({ action: "left_click" });
   await step({ action: "fill", target: a("#pw", { role: "textbox", tag: "input", type: "password" }), sensitive: true, value: "hunter2" });
-  // A page the user opens themselves (the address bar): after a quiet moment.
-  w.ctx.chrome.tabs.onUpdated.emit(1, { url: "https://app.example/too-soon" }, {});
-  await w.settle(3000);
-  w.ctx.chrome.tabs.onUpdated.emit(1, { url: "https://app.example/typed" }, {});
+  // Only a page the user opens themselves (the address bar): not one a page
+  // loads, however late, nor an address an app gives itself.
+  await w.settle(5000);
+  load(1, "https://app.example/orders/1234", "https://app.example/start");
+  w.ctx.chrome.tabs.onUpdated.emit(1, { url: "https://app.example/orders/1234#tab" }, {});
+  load(2, "https://other.example/");
+  load(1, "https://app.example/typed");
   w.ctx.chrome.tabs.onUpdated.emit(1, { url: "https://app.example/typed" }, {});
   w.ctx.chrome.tabs.onUpdated.emit(1, { url: "about:blank" }, {});
   await w.settle(10);
+  const badges = [];
+  w.chrome.action = { setBadgeText: async (b) => badges.push(b), setBadgeBackgroundColor: async () => {} };
+  w.ctx.chrome.tabs.onUpdated.emit(1, { status: "loading" }, {});
+  w.ctx.chrome.tabs.onUpdated.emit(2, { status: "loading" }, {});
+  check("record: REC is put back on with each page (Firefox takes it off)", same(badges, [{ tabId: 1, text: "REC" }]), show(badges));
   r = await w.message({ type: "profiles:state" }, w.fromPopup);
-  check("state: recording here, with the step count", r?.recording?.here === true && r.recording.steps === 6, show(r?.recording));
+  check("state: recording here, with the step count", r?.recording?.here === true && r.recording.steps === 12 && r.recording.note === "", show(r?.recording));
+  await w.message({ type: "recordLeftOut", what: "frames" }, w.fromPage(2));
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("state: a frame used in another tab says nothing", r?.recording?.note === "", show(r?.recording));
+  await w.message({ type: "recordLeftOut", what: "steps" }, w.fromPage(1));
+  await w.message({ type: "recordLeftOut", what: "frames" }, w.fromPage(1));
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("state: one used in this tab: what's done there isn't recorded", /what's done inside frames isn't recorded/.test(r?.recording?.note), show(r?.recording));
   r = await w.message({ type: "profiles:stopRecording", save: true, name: "  " }, w.fromPopup);
   check("stop and save: a name is needed", /Give the profile a name/.test(r?.error), show(r));
   r = await w.message({ type: "profiles:stopRecording", save: true, name: "Flow", description: "Does it" }, w.fromPopup);
   const p = w.local.data.profiles?.[0];
-  check("stop and save: saved, by the user", r?.ok && p?.by === "user" && p.name === "Flow", show(r));
-  check("recorded: start page, a double-click (its clicks merged), the field's last value, the password without its value, the typed URL",
+  check("stop and save: saved, by the user", r?.ok && /inside frames isn't recorded/.test(r.note) && p?.by === "user" && p.name === "Flow", show(r));
+  check("recorded: start page, a click and a double-click (its two clicks merged), four quick clicks as four, two on different elements as two, the field's last value, the password without its value, the typed URL",
     same(p?.steps.map((s) => [s.action, s.target?.css || s.url, s.value ?? (s.sensitive ? "*" : null)]),
-      [["navigate", "https://app.example/start", null], ["left_click", "#one", null], ["double_click", "#one", null], ["fill", "#q", "ab"], ["fill", "#pw", "*"], ["navigate", "https://app.example/typed", null]]),
+      [["navigate", "https://app.example/start", null], ["left_click", "#one", null], ["double_click", "#one", null], ...["#plus", "#plus", "#plus", "#plus", "#x", "#y"].map((css) => ["left_click", css, null]), ["fill", "#q", "ab"], ["fill", "#pw", "*"], ["navigate", "https://app.example/typed", null]]),
     show(p?.steps));
   check("recorded: other tabs, frames and junk steps left out", !JSON.stringify(p).includes("#two") && !JSON.stringify(p).includes("#three"));
   check("recorded: a password's value never stored", !JSON.stringify(w.local.data).includes("hunter2") && !JSON.stringify(w.session.data).includes("hunter2"));
@@ -490,9 +685,7 @@ async function world(opts = {}) {
   await step({ action: "left_click", target: a("#a") }, 2);
   await w.bg.unshareTab(2);
   await step({ action: "left_click", target: a("#b") }, 2);
-  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/typed" }, {});
-  await w.settle(3000);
-  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/typed" }, {});
+  load(2, "https://mine.example/typed");
   await w.settle(10);
   r = await w.message({ type: "profiles:state" }, w.fromPopup);
   check("record: unshared meanwhile -> paused, steps not kept", r?.recording?.paused === true && r.recording.steps === 2, show(r?.recording));
@@ -500,7 +693,94 @@ async function world(opts = {}) {
   await step({ action: "left_click", target: a("#c") }, 2);
   r = await w.message({ type: "profiles:state" }, w.fromPopup);
   check("record: shared again -> goes on", r?.recording?.paused === false && r.recording.steps === 3, show(r?.recording));
+  for (let i = 0; i < 198; i++) await step({ action: "left_click", target: a(`#n${i}`) }, 2);
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("record: the 201st step isn't kept, and it's said", r?.recording?.steps === 200 && /^Only the first 200 steps are kept/.test(r.recording.note), show(r?.recording));
   await w.message({ type: "profiles:stopRecording", save: false }, w.fromPopup);
+
+  // What a step replaces, and what's added to the last one.
+  await w.message({ type: "profiles:record", tabId: 2 }, w.fromPopup);
+  const says = (msg) => w.message(msg, w.fromPage(2));
+  const box = (css, extra = {}) => a(css, { role: "textbox", tag: "input", ...extra });
+  const steps = () => w.local.data.profileRecording.steps.slice(1).map((s) => [s.action, s.target?.css ?? s.url ?? s.key, ...["value", "repeat", "modifiers", "answers", "tooLong"].filter((k) => k in s).map((k) => s[k])]);
+  await says({ type: "recordStep", step: { action: "fill", target: box("", { name: "Name" }), value: "Ann" } });
+  await says({ type: "recordStep", step: { action: "fill", target: box("", { name: "Town" }), value: "Oslo" } });
+  await says({ type: "recordStep", step: { action: "fill", target: box("", { name: "Town", nth: 1 }), value: "Bergen" } });
+  check("record: fields without a path are told apart by name and number", same(steps().map((s) => s[2]), ["Ann", "Oslo", "Bergen"]), show(steps()));
+  await says({ type: "recordStep", step: { action: "left_click", target: a("#label"), modifiers: "ctrl" } });
+  await says({ type: "recordAnswer", answer: "ok" });
+  await says({ type: "recordAnswer", answer: "my secret" });
+  await says({ type: "recordStep", instead: true, step: { action: "fill", target: box("#box", { type: "checkbox" }), value: "true" } });
+  check("record: a checkbox's value takes the place of the click on its label, with the answer given to it; no other text", same(steps().at(-1), ["fill", "#box", "true", ["ok"]]) && steps().length === 4, show(steps()));
+  await says({ type: "recordStep", step: { action: "fill", target: box("#ed"), value: "one" } });
+  await says({ type: "recordStep", step: { action: "left_click", target: a("#bold"), modifiers: "ctrl+shift" } });
+  await says({ type: "recordStep", again: true, step: { action: "fill", target: box("#ed"), value: "one two" } });
+  check("record: an editor written in again: once, with all its text; a click's modifiers are kept", same(steps().slice(4), [["left_click", "#bold", "ctrl+shift"], ["fill", "#ed", "one two"]]), show(steps()));
+  for (let i = 0; i < 3; i++) await says({ type: "recordStep", step: { action: "key", key: "ArrowDown", target: box("#q") } });
+  for (let i = 0; i < 2; i++) await says({ type: "recordStep", step: { action: "key", key: "Enter", target: box("#q") } });
+  check("record: an arrow key pressed three times is one step; Enter isn't", same(steps().slice(6), [["key", "#q", 3], ["key", "#q"], ["key", "#q"]]), show(steps()));
+  w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId: 2, url: "https://mine.example/typed", type: "main_frame", requestId: "late" });
+  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/app/given-before" }, {});
+  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/typed" }, {});
+  await w.settle(10);
+  check("record: a page the user opens, though the one before still gave itself an address", same(steps().at(-1), ["navigate", "https://mine.example/typed"]), show(steps()));
+  await says({ type: "recordStep", step: { action: "navigate", url: "https://mine.example/typed" } });
+  check("record: a page both noticed and told is one step", steps().filter((s) => s[0] === "navigate").length === 1, show(steps()));
+  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/late" }, {});
+  w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId: 2, url: "https://mine.example/late", type: "main_frame", requestId: "later" });
+  await w.settle(10);
+  check("record: one whose request is told after the tab got there", same(steps().at(-1), ["navigate", "https://mine.example/late"]), show(steps()));
+  const told = steps().length;
+  w.ctx.chrome.tabs.onUpdated.emit(2, { url: "https://mine.example/linked" }, {});
+  w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId: 2, url: "https://mine.example/linked", originUrl: "https://mine.example/late", type: "main_frame", requestId: "link" });
+  await w.settle(10);
+  check("... but not a link's", steps().length === told, show(steps()));
+  await says({ type: "recordStep", step: { action: "fill", target: box("#long"), value: "x".repeat(10001) } });
+  await says({ type: "recordLeftOut", what: "editors" });
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("record: a text that's too long, and an editor that held something: said", steps().at(-1)[2] === true && /^You wrote in an editor that already held something.* A text of more than 10000 characters isn't kept/.test(r?.recording?.note), show(r?.recording));
+
+  // Keys outside text fields: an app's shortcuts, or a text.
+  const press = (keys) => Promise.all([...keys].map((key) => says({ type: "recordStep", step: { action: "key", key } })));
+  const keysNow = () => w.local.data.profileRecording.steps.filter((s) => s.action === "key" && !s.target).map((s) => s.key + (s.repeat || ""));
+  await press("gi");
+  await w.settle(4000);
+  await press("jjj");
+  check("record: a few letters outside a field are shortcuts; one again and again is one step", same(keysNow(), ["g", "i", "j3"]), show(keysNow()));
+  await w.settle(4000);
+  await press("hunter2");
+  await w.settle(4000);
+  await press("a1");
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("record: a text or a digit typed there isn't kept, and it's said", same(keysNow(), ["g", "i", "j3"]) && /You typed where there's no text field/.test(r?.recording?.note), `${show(keysNow())} ${show(r?.recording)}`);
+  w.ctx.chrome.tabs.onCreated.emit({ id: 77, openerTabId: 2, url: "about:blank" });
+  await w.settle(10);
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("record: a tab opened from the recorded one: what's done there isn't recorded", /A new tab was opened from this one/.test(r?.recording?.note), show(r?.recording));
+
+  // An update of the add-on waits for it, and it outlasts one.
+  const reloads = () => w.calls.filter((k) => k[0] === "runtime.reload").length;
+  w.ctx.chrome.runtime.onUpdateAvailable.emit({});
+  await w.settle(5000);
+  check("update: waits for a recording", reloads() === 0);
+  const stored = structuredClone(w.local.data);
+  await w.message({ type: "profiles:stopRecording", save: false }, w.fromPopup);
+  vm.runInContext("userPlaybacks", w.ctx).set(2, { tabId: 2 });
+  await w.settle(5000);
+  check("update: ... and for a profile the user plays", reloads() === 0);
+  vm.runInContext("userPlaybacks", w.ctx).delete(2);
+  vm.runInContext("reloadIfIdle()", w.ctx);
+  await w.settle(5000);
+  check("update: then it's applied", reloads() === 1, reloads());
+  const after = await world({ local: stored, own: [2] });
+  r = await after.message({ type: "recordingState" }, after.fromPage(2));
+  check("record: goes on after the add-on was reloaded", r?.recording === true && vm.runInContext("recording.steps.length", after.ctx) === stored.profileRecording.steps.length, show(r));
+  after.ctx.chrome.runtime.onStartup.emit();
+  await after.settle(20);
+  r = await after.message({ type: "recordingState" }, after.fromPage(2));
+  const kept = await after.message({ type: "profiles:state" }, after.fromPopup);
+  check("record: ... after Firefox was closed, another tab with that number isn't recorded, and the steps can be saved", r?.recording === false && /Firefox was closed since/.test(kept?.recording?.note) && (await after.message({ type: "profiles:stopRecording", save: true, name: "Kept" }, after.fromPopup))?.ok === true && after.local.data.profiles.some((x) => x.name === "Kept"), show(kept?.recording));
+
   w.tabs.get(2).url = "about:config";
   r = await w.message({ type: "profiles:share", tabId: 3 }, w.fromPopup);
   check("share: a tab that can't be shared -> says so", /can't be shared/.test(r?.error), show(r));
@@ -577,8 +857,18 @@ async function world(opts = {}) {
   const sentNow = w.sentToPage("setFormValue").slice(sentBefore);
   check("user play: ...and the second field wasn't filled", sentNow.length === 1 && sentNow[0][2].ref === "ref_ab_name", show(sentNow.map((k) => k[2].ref)));
 
-  // A step that needs the user's own input: the popup says so to the user.
+  // The user's own profile on a site they blocked for Claude.
   w.share(2);
+  w.ctx.chrome.storage.onChanged.emit({ blockedSites: { newValue: { domains: ["bank.example"] } } }, "local");
+  w.local.data.profiles = [{ id: "p3", name: "Bank", by: "user", created: 1, steps: [{ action: "navigate", url: "https://bank.example/" }] }];
+  r = await w.message({ type: "profiles:play", id: "p3", tabId: 2 }, w.fromPopup);
+  await w.settle(11000);
+  r = await w.message({ type: "profiles:state" }, w.fromPopup);
+  check("user play: goes to a site they blocked for Claude", r?.lastPlay?.text === 'Played "Bank": all 1 steps.' && w.tabs.get(2).url === "https://bank.example/", show(r?.lastPlay));
+  w.ctx.chrome.storage.onChanged.emit({ blockedSites: { newValue: {} } }, "local");
+  w.tabs.get(2).url = "https://example.com/";
+
+  // A step that needs the user's own input: the popup says so to the user.
   w.local.data.profiles = [{ id: "p2", name: "Sign in", by: "user", created: 1, steps: [
     { action: "fill", target: { role: "textbox", name: "Password", tag: "input", css: "#pw", type: "password" }, sensitive: true },
   ] }];

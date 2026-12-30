@@ -6,18 +6,19 @@ import { bg, lib, server, take, between, method, context, run, fakeClock, settle
 const GIF_SECTION = between(bg, "// --- GIF recordings (gif_creator) ---", "// --- Page loads a click or a key starts ---");
 const HANDLER = method(bg, "  async gif_creator(args, control, request) {");
 
-function world({ clock = fakeClock(), controlled = [1, 2, 3] } = {}) {
+// urls: what the tab shows each time it's asked about.
+function world({ clock = fakeClock(), controlled = [1, 2, 3], urls = [] } = {}) {
   const log = [];
   const ctx = context({
     ...clock.globals(),
     controlled: new Set(controlled),
     isControlledNow(id) { return ctx.controlled.has(id); },
     canActIn(id, request) { return ctx.controlled.has(id) || (request?.playbackTab === id && id !== undefined); },
-    async focusAnchor() { return null; }, noteClaudeStep() {}, blockedSiteOf() { return null; },
+    async focusAnchor() { return null; }, noteClaudeStep() {}, blockedSiteOf(url) { return /bank/.test(url) ? { site: "bank.example" } : null; },
     async sleep(ms) { log.push(["sleep", ms]); },
     async takeScreenshot(tabId, request, options) { log.push(["shot", tabId, options]); return { base64: `SHOT${tabId}`, imageId: null, view: {} }; },
     async putFiles(args, files, request) { log.push(["put", args, files]); return { content: [{ type: "text", text: `Dropped ${files[0].name} at (${args.coordinate}).` }] }; },
-    chrome: { runtime: { getURL: (p) => `moz-extension://x/${p}` } },
+    chrome: { runtime: { getURL: (p) => `moz-extension://x/${p}` }, tabs: { get: async (id) => ({ id, url: urls.shift() ?? "https://a.example/" }) } },
     fetch: async () => { throw new Error("no fetch here"); },
   });
   run(ctx, [take(bg, "function textResult(text) {"), take(bg, "function errorResult(text) {"), take(bg, "function addNote(result, note) {")].join("\n"));
@@ -125,6 +126,12 @@ const text = (r) => r?.content?.find((i) => i.type === "text")?.text ?? "";
 
 // ---------------------------------------------------------------- addGifFrame
 {
+  for (const [what, urls, shots] of [["before the picture", ["https://bank.example/"], 0], ["while it's taken", ["https://a.example/", "https://bank.example/"], 1]]) {
+    const w = world({ urls });
+    w.recs.set("s1", { recording: true, frames: [], dropped: 0, at: 0 });
+    await w.ctx.addGifFrame({ ...req(w.clock), gifStep: { tabId: 1, label: "Click" } }, { content: [] });
+    check(`addGifFrame: a site the user blocked, there ${what}: no frame`, w.recs.get("s1").frames.length === 0 && w.log.filter((l) => l[0] === "shot").length === shots, show(w.log));
+  }
   const start = (w, extra = {}) => w.recs.set("s1", { recording: true, frames: [], dropped: 0, at: 0, ...extra });
   const step = { tabId: 1, label: "Click", click: [10, 20], drag: null };
   {
@@ -252,7 +259,7 @@ const text = (r) => r?.content?.find((i) => i.type === "text")?.text ?? "";
     isControlledNow: (id) => controlled.has(id),
     canActIn: (id) => controlled.has(id),
     debugEvent() {}, setGlow() {},
-    capturing: new Map(), screenshotStore: new Map(),
+    capturing: new Map(), screenshotStore: new Map(), blockedSiteOf: () => null,
     chrome: {
       tabs: {
         get: async (id) => ({ id, windowId: 7, active: true }),

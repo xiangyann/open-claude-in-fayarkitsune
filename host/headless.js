@@ -48,8 +48,7 @@ const PREFS = {
 };
 
 export const HEADLESS_DIR = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "headless");
-// (Of an empty profile too: they're what stays of it.)
-export const HEADLESS_DOWNLOADS = path.join(HEADLESS_DIR, "downloads");
+const SNAP_DIR = path.join(os.homedir(), "snap", "firefox", "common", "open-claude-in-fayarkitsune");
 const LOCK = path.join(HEADLESS_DIR, "in-use.json"); // while a Firefox has the kept profile
 
 // Firefox's program: `configured` (config.json's "firefox"), or where it's
@@ -72,6 +71,29 @@ export function findFirefox(configured) {
   const found = places.find((place) => fs.existsSync(place));
   if (found) return found;
   throw new Error(`Firefox wasn't found where it's usually installed. Put the full path of its program in ${path.join(path.dirname(HEADLESS_DIR), "config.json")}, as "firefox".`);
+}
+
+// Whether that Firefox is a snap, as Ubuntu's own is (/usr/bin/firefox is a
+// script there that runs it).
+export function isSnap(firefox, platform = process.platform) {
+  if (platform !== "linux") return false;
+  try {
+    const real = fs.realpathSync(firefox);
+    if (firefox.startsWith("/snap/") || real.startsWith("/snap/") || path.basename(real) === "snap") return true;
+    return fs.statSync(real).size < 10000 && fs.readFileSync(real, "utf8").includes("/snap/bin/firefox");
+  } catch {
+    return false;
+  }
+}
+
+// Where a headless Firefox's things go: its kept profile, those of empty
+// ones, and downloads (of an empty profile too: they're what stays of it). A
+// snap has a /tmp of its own and can't read hidden folders like ~/.config, so
+// it gets the folder that's there for its files.
+export function headlessDirs(firefox, platform) {
+  const snap = isSnap(firefox, platform);
+  const kept = snap ? path.join(SNAP_DIR, "headless") : HEADLESS_DIR;
+  return { kept, temp: snap ? SNAP_DIR : os.tmpdir(), downloads: path.join(kept, "downloads") };
 }
 
 const alive = (pid) => {
@@ -102,11 +124,11 @@ async function removeDir(dir) {
 }
 
 // Folders of headless browsers whose server ended without cleaning up.
-function removeLeftovers() {
+function removeLeftovers(dir) {
   try {
-    for (const name of fs.readdirSync(os.tmpdir())) {
+    for (const name of fs.readdirSync(dir)) {
       const pid = Number(new RegExp(`^${TEMP_PREFIX}(\\d+)-`).exec(name)?.[1]);
-      if (pid && pid !== process.pid && !alive(pid)) fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+      if (pid && pid !== process.pid && !alive(pid)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
     }
   } catch {
     // (Still in use: the next one gets it.)
@@ -115,10 +137,29 @@ function removeLeftovers() {
 
 // --- The kept profile: one Firefox at a time ---
 
+// What the lock file says. One that can't be read may be just being written;
+// if it still can't a moment later, it was cut off (by a power cut, say), and
+// holds nothing.
+function readLock() {
+  const read = () => JSON.parse(fs.readFileSync(LOCK, "utf8")) ?? {};
+  try {
+    return read();
+  } catch (err) {
+    if (err.code) throw err; // (no such file)
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  try {
+    return read();
+  } catch (err) {
+    if (err.code) throw err;
+    return {};
+  }
+}
+
 // What has it open ("headless" or "sign-in"), or null.
 export function keptProfileInUse() {
   try {
-    const { pid, at, what } = JSON.parse(fs.readFileSync(LOCK, "utf8"));
+    const { pid, at, what } = readLock();
     // (Written before the computer last started: that program is gone,
     // whatever has its number now.)
     if (Number.isInteger(pid) && alive(pid) && at > Date.now() - os.uptime() * 1000) return what === "sign-in" ? "sign-in" : "headless";
@@ -159,8 +200,9 @@ function writePrefs(profile, downloads) {
 export async function openToSignIn(firefox) {
   const lock = lockKeptProfile("sign-in");
   try {
-    const profile = path.join(HEADLESS_DIR, "profile");
-    writePrefs(profile, HEADLESS_DOWNLOADS);
+    const dirs = headlessDirs(firefox);
+    const profile = path.join(dirs.kept, "profile");
+    writePrefs(profile, dirs.downloads);
     const child = spawn(firefox, ["--no-remote", "--wait-for-browser", "--profile", profile], { detached: true, stdio: "ignore" });
     await new Promise((resolve, reject) => child.once("spawn", resolve).once("error", reject));
     lock.write(child.pid);
@@ -201,9 +243,11 @@ function allowUserScripts(profile, extensionDir, allowed) {
 // config }, userScripts, version, unknownOutcome, signal, onGone(why) }.
 export async function startHeadless(options) {
   const { firefox, kept, files, settings, userScripts, version, unknownOutcome, signal, onGone } = options;
-  removeLeftovers();
+  const dirs = headlessDirs(firefox);
+  fs.mkdirSync(dirs.temp, { recursive: true });
+  removeLeftovers(dirs.temp);
   const lock = kept ? lockKeptProfile("headless") : null;
-  const home = kept ? HEADLESS_DIR : fs.mkdtempSync(path.join(os.tmpdir(), `${TEMP_PREFIX}${process.pid}-`));
+  const home = kept ? dirs.kept : fs.mkdtempSync(path.join(dirs.temp, `${TEMP_PREFIX}${process.pid}-`));
   const profile = path.join(home, "profile");
   const pending = new Map(); // id -> { resolve, reject, timer, message, expiresAt }
   const prefix = randomUUID().slice(0, 8);
@@ -306,7 +350,7 @@ export async function startHeadless(options) {
     const url = `ws://127.0.0.1:${httpServer.address().port}/${secret}`;
     const extensionDir = path.join(home, "extension");
     writeExtension(extensionDir, files, `const SERVER_URL = ${JSON.stringify(url)};\nconst HEADLESS = ${JSON.stringify(settings)};\n`);
-    writePrefs(profile, HEADLESS_DOWNLOADS);
+    writePrefs(profile, dirs.downloads);
     allowUserScripts(profile, extensionDir, userScripts);
     // Where Firefox writes the port it took (not an earlier run's).
     const addressFile = path.join(profile, "WebDriverBiDiServer.json");
@@ -377,6 +421,7 @@ export async function startHeadless(options) {
 
   return {
     kept,
+    downloads: dirs.downloads,
     get ended() { return ended; },
     // As sendToExtension, for this browser.
     call(tool, args, callSignal, timeoutMs) {

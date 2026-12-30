@@ -3,6 +3,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import os from "node:os";
+import { headlessDirs, isSnap } from "../../host/headless.js";
 import { check, done, REPO } from "../lib/common.mjs";
 
 const read = (...p) => fs.readFileSync(path.join(REPO, ...p), "utf8");
@@ -15,6 +17,19 @@ const same = async (what, stored, want) => {
   check(what, JSON.stringify(got) === JSON.stringify(want), JSON.stringify(got));
 };
 const off = { on: false, permission: null, profile: null };
+// ---------- where its things go ----------
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fayar-test-snap-"));
+const program = (name, data) => { fs.writeFileSync(path.join(dir, name), data); return path.join(dir, name); };
+const wrapper = program("firefox", "#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n");
+const normal = program("firefox-bin", "\x7fELF");
+check("Ubuntu's /usr/bin/firefox, a script that runs the snap, is one; another program isn't", isSnap(wrapper, "linux") && !isSnap(normal, "linux") && !isSnap(path.join(dir, "gone"), "linux"));
+check("... and only on Linux", !isSnap(wrapper, "win32") && !isSnap(wrapper, "darwin"));
+const inSnap = path.join(os.homedir(), "snap", "firefox", "common");
+const [snap, other] = [headlessDirs(wrapper, "linux"), headlessDirs(normal, "linux")];
+check("a snap gets the folder it can read, for all of it", Object.values(snap).every((d) => d.startsWith(inSnap)), JSON.stringify(snap));
+check("... others the temp folder and ~/.config", other.temp === os.tmpdir() && other.kept === path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "headless") && other.downloads === path.join(other.kept, "downloads"), JSON.stringify(other));
+fs.rmSync(dir, { recursive: true });
+
 await same("nothing stored: off", undefined, off);
 await same("storage unavailable: off", "broken", off);
 await same("only true is on", { on: "true" }, off);

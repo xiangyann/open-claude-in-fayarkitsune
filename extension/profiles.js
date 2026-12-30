@@ -8,21 +8,26 @@
 // Loaded after background.js and waits.js, whose globals it uses.
 
 const PROFILES_KEY = "profiles"; // storage.local: the saved profiles
-const RECORDING_KEY = "profileRecording"; // storage.session: the recording going on
+const RECORDING_KEY = "profileRecording"; // storage.local: the recording going on
 const CLAUDE_STEPS_KEY = "claudeSteps"; // storage.session: what Claude did, by tab
 const MAX_PROFILES = 100;
 const MAX_STEPS = 200;
-const MAX_CLAUDE_STEPS = 60; // kept for each tab
+const MAX_CLAUDE_STEPS = MAX_STEPS - 1; // kept for each tab (a profile's start page is one more)
+const MAX_VALUE = 10000; // a longer text isn't kept
 const STEP_WAIT_MS = 6000; // a step waits this long for its element
+const LIST_WAIT_MS = 1000; // before an arrow key in a field just filled in: its suggestions come
+const QUESTION_WAIT_MS = 3000; // a step's questions (confirm, prompt) come within this
+const MAX_REACTION_MS = 10000; // the page gets this long at most to answer the step before
+const TYPING_GAP_MS = 3000; // letters pressed faster than this outside a field are a text, not shortcuts
 const USER_PLAY_MS = 600000; // a profile the user plays gets this long
-const NAVIGATION_AFTER_STEP_MS = 2500; // a page load sooner than this after a step came from it
 
-let recording = null; // { tabId, startUrl, steps, startedAt, lastStepAt }
-const claudeSteps = new Map(); // tabId -> [{ session, url, step }]
+let recording = null; // { tabId, steps, startedAt, full?, … }: the others, something was left out (LEFT_OUT); tabId -1, its tab went with a restart
+const claudeSteps = new Map(); // tabId -> [{ session, url, step, drag?, back?, cut? }]: step null, in a frame, or a drag; back, by going back or forward; cut, older ones were dropped
 
 const profilesReady = (async () => {
   try {
-    const { [RECORDING_KEY]: rec, [CLAUDE_STEPS_KEY]: steps } = await chrome.storage.session.get([RECORDING_KEY, CLAUDE_STEPS_KEY]);
+    const { [RECORDING_KEY]: rec } = await chrome.storage.local.get(RECORDING_KEY);
+    const { [CLAUDE_STEPS_KEY]: steps } = await chrome.storage.session.get(CLAUDE_STEPS_KEY);
     if (rec && typeof rec.tabId === "number" && Array.isArray(rec.steps)) recording = rec;
     for (const [tabId, list] of Array.isArray(steps) ? steps : []) {
       if (typeof tabId === "number" && Array.isArray(list)) claudeSteps.set(tabId, list);
@@ -32,8 +37,20 @@ const profilesReady = (async () => {
   }
 })();
 
-const saveRecording = () => chrome.storage.session.set({ [RECORDING_KEY]: recording }).catch(() => {});
+// (In storage.local: an update of the add-on empties storage.session.)
+const saveRecording = () => chrome.storage.local.set({ [RECORDING_KEY]: recording }).catch(() => {});
 const saveClaudeSteps = () => chrome.storage.session.set({ [CLAUDE_STEPS_KEY]: [...claudeSteps] }).catch(() => {});
+
+// After Firefox was closed, another tab may have the number of the one that
+// was recorded: what's recorded can still be saved, but it doesn't go on.
+chrome.runtime.onStartup.addListener(async () => {
+  await profilesReady;
+  if (!recording) return;
+  const { tabId } = recording;
+  recording.tabId = -1;
+  saveRecording();
+  if (tabId >= 0) endRecordingIn(tabId);
+});
 
 // --- Steps and profiles as stored ---
 // Steps come from content scripts and from storage that an import filled:
@@ -47,17 +64,50 @@ function cleanAnchor(anchor) {
     role: text(anchor.role, 40) || "",
     name: text(anchor.name, 200) || "",
     tag: (text(anchor.tag, 40) || "").toLowerCase(),
-    css: text(anchor.css, 600) || "",
+    // (Cut, it could lead somewhere else.)
+    css: typeof anchor.css === "string" && anchor.css.length <= 2000 ? anchor.css : "",
   };
   if (text(anchor.text, 200)) out.text = text(anchor.text, 200);
   if (text(anchor.type, 40)) out.type = text(anchor.type, 40);
   if (Number.isInteger(anchor.nth) && anchor.nth > 0 && anchor.nth < 1000) out.nth = anchor.nth;
+  if (anchor.hidden === true) out.hidden = true;
+  if (text(anchor.row, 500)) out.row = text(anchor.row, 500);
+  if (out.row && anchor.alone === true) out.alone = true;
   return out.tag ? out : null;
 }
 
 const CLICK_STEPS = new Set(["left_click", "double_click", "right_click", "triple_click"]);
 
+const ANSWERS = new Set(["ok", "cancel", "text"]); // to a page's confirm or prompt; text: one the user typed
+const SWITCHED = new Set(["true", "false"]); // what a click or a key on a switch left it at
+const MODIFIER_KEYS = ["ctrl", "alt", "shift", "meta"];
+
+// Besides what a step does, what playing it needs to know: wait, how long
+// the page took to answer the step before (see letPageReact); hover and
+// scroll, what brought its element up (see findStep); answers to the page's
+// questions, with the questions, and how many of them (onNext, the last ones)
+// were asked by the page it led to.
 function cleanStep(step) {
+  const out = cleanAction(step);
+  if (!out) return null;
+  if (step.wait === "page" || (step.wait >= 100 && step.wait <= MAX_REACTION_MS)) out.wait = step.wait;
+  const hover = cleanAnchor(step.hover);
+  if (hover) out.hover = hover;
+  if (Number.isFinite(step.scroll?.top)) {
+    const target = cleanAnchor(step.scroll.target);
+    out.scroll = { top: step.scroll.top, ...(target ? { target } : {}) };
+  }
+  const given = (Array.isArray(step.answers) ? step.answers : []).map((answer, i) => [answer, text(step.questions?.[i], 200) ?? null])
+    .filter(([answer]) => ANSWERS.has(answer)).slice(0, 20);
+  if (given.length) {
+    out.answers = given.map(([answer]) => answer);
+    if (given.some(([, question]) => question !== null)) out.questions = given.map(([, question]) => question);
+    if (Number.isInteger(step.onNext) && step.onNext > 0) out.onNext = Math.min(step.onNext, given.length);
+  }
+  return out;
+}
+
+function cleanAction(step) {
   if (!step || typeof step !== "object") return null;
   const { action } = step;
   if (action === "navigate") {
@@ -65,19 +115,34 @@ function cleanStep(step) {
     return url && /^https?:\/\//i.test(url) ? { action, url } : null;
   }
   const target = cleanAnchor(step.target);
-  if (CLICK_STEPS.has(action)) return target ? { action, target } : null;
+  if (CLICK_STEPS.has(action)) {
+    const held = modifierBits(text(step.modifiers, 40));
+    const modifiers = MODIFIER_KEYS.filter((key) => held & modifierBits(key)).join("+");
+    const spot = Array.isArray(step.spot) && step.spot.length === 2 && step.spot.every((part) => part >= 0 && part <= 1) ? step.spot : null;
+    return target ? {
+      action, target, ...(modifiers ? { modifiers } : {}), ...(spot ? { spot } : {}), ...(SWITCHED.has(step.state) ? { state: step.state } : {}),
+    } : null;
+  }
+  // (A text that's too long isn't cut: playing stops there.)
   if (action === "fill" || action === "type") {
     if (!target) return null;
     if (step.sensitive) return { action, target, sensitive: true };
     const key = action === "fill" ? "value" : "text";
-    const value = text(step[key], 10000);
-    return value === undefined ? null : { action, target, [key]: value };
+    const value = step[key];
+    if (step.tooLong || value?.length > MAX_VALUE) return { action, target, tooLong: true };
+    if (typeof value !== "string") return null;
+    // (All the options chosen in a list that takes several.)
+    const values = action === "fill" && Array.isArray(step.values) && step.values.length <= 1000 && step.values.every((v) => typeof v === "string") ? step.values : null;
+    // (empty: nothing else was in the field.)
+    return { action, target, [key]: value, ...(values ? { values } : {}), ...(action === "type" && step.empty === true ? { empty: true } : {}) };
   }
   if (action === "key") {
-    const key = text(step.key, 200);
-    if (!key) return null;
+    const { key } = step;
+    const on = target ? { target } : {};
+    if (step.tooLong || key?.length > MAX_VALUE) return { action, tooLong: true, ...on };
+    if (typeof key !== "string" || !key) return null;
     const repeat = Number.isInteger(step.repeat) && step.repeat > 1 ? Math.min(step.repeat, 100) : undefined;
-    return { action, key, ...(repeat ? { repeat } : {}), ...(target ? { target } : {}) };
+    return { action, key, ...(repeat ? { repeat } : {}), ...on, ...(SWITCHED.has(step.state) ? { state: step.state } : {}) };
   }
   return null;
 }
@@ -136,16 +201,25 @@ function startUrlOf(profile) {
 const hostOf = (url) => (URL.canParse(url) ? new URL(url).host : url);
 
 function describeStep(step) {
-  const what = step.target ? `${step.target.role || step.target.tag}${step.target.name ? ` "${step.target.name.slice(0, 60)}"` : step.target.text ? ` "${step.target.text.slice(0, 60)}"` : ""}` : "";
+  const answered = step.answers ? ` (then answer ${step.answers.map((answer) => (answer === "ok" ? "OK" : answer === "text" ? "with the user's own text" : "Cancel")).join(", ")})` : "";
+  return describeAction(step) + answered;
+}
+
+function describeAction(step) {
+  const named = step.target ? `${step.target.role || step.target.tag}${step.target.name ? ` "${step.target.name.slice(0, 60)}"` : step.target.text ? ` "${step.target.text.slice(0, 60)}"` : ""}` : "";
+  const inRow = step.target?.row && !step.target.alone ? ` in the row "${step.target.row.slice(0, 60)}"` : "";
+  const what = named + inRow;
+  const held = step.modifiers ? `${step.modifiers}+` : "";
+  const notKept = step.sensitive ? " (the user's own input)" : step.tooLong ? " (a text too long to keep)" : "";
   switch (step.action) {
     case "navigate": return `go to ${step.url}`;
-    case "left_click": return `click ${what}`;
-    case "double_click": return `double-click ${what}`;
-    case "right_click": return `right-click ${what}`;
-    case "triple_click": return `triple-click ${what}`;
-    case "fill": return `fill in ${what}${step.sensitive ? " (the user's own input)" : ""}`;
-    case "type": return `type into ${what}${step.sensitive ? " (the user's own input)" : ""}`;
-    case "key": return `press ${step.key}${step.repeat ? ` ×${step.repeat}` : ""}${what ? ` in ${what}` : ""}`;
+    case "left_click": return `${held}click ${what}`;
+    case "double_click": return `${held}double-click ${what}`;
+    case "right_click": return `${held}right-click ${what}`;
+    case "triple_click": return `${held}triple-click ${what}`;
+    case "fill": return `fill in ${what}${notKept}`;
+    case "type": return `type into ${what}${notKept}`;
+    case "key": return `press ${step.tooLong ? "keys (too many to keep)" : step.key}${step.repeat ? ` ×${step.repeat}` : ""}${what ? ` in ${what}` : ""}`;
     default: return step.action;
   }
 }
@@ -161,75 +235,195 @@ function setRecordingBadge(tabId, on) {
   if (on) chrome.action.setBadgeBackgroundColor({ tabId, color: "#d70022" }).catch(() => {});
 }
 
+// The page stops recording (or, for a page of another tab, never should have).
+function endRecordingIn(tabId) {
+  setRecordingBadge(tabId, false);
+  chrome.tabs.sendMessage(tabId, { type: "record", on: false }, { frameId: 0 }).catch(() => {});
+  reconsiderTab(tabId); // (its questions: see dialogDeadline)
+}
+
+// Whether one is going on, for an update to wait for.
+const isRecording = () => Boolean(recording) && isControlledNow(recording.tabId);
+
 async function startRecording(tabId) {
   await profilesReady;
   if (recording) return { error: "Another recording is going on: stop it first." };
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/^https?:\/\//i.test(tab.url || "")) return { error: "Only web pages can be recorded: open one in this tab first." };
   if (!isControlledNow(tabId)) return { error: NOT_SHARED };
-  recording = { tabId, steps: [{ action: "navigate", url: tab.url }], startedAt: Date.now(), lastStepAt: Date.now() };
+  recording = { tabId, steps: [{ action: "navigate", url: tab.url }], startedAt: Date.now() };
   await saveRecording();
   setRecordingBadge(tabId, true);
   chrome.tabs.sendMessage(tabId, { type: "record", on: true }, { frameId: 0 }).catch(() => {});
+  await reconsiderTab(tabId); // the page's questions are the user's now, and their answers are recorded
   return { ok: true };
+}
+
+// What a recording doesn't hold, if anything was left out: by the word it's
+// told with (see tellLeftOut in content.js).
+const LEFT_OUT = {
+  full: `Only the first ${MAX_STEPS} steps are kept, the most a profile can have.`,
+  frames: "This page has a frame (an embedded form, say) that was used: what's done inside frames isn't recorded.",
+  editors: "You wrote in an editor that already held something: that text isn't kept, and playing stops there for you to write it.",
+  drags: "You moved something with the mouse: drags aren't recorded.",
+  newTab: "A new tab was opened from this one: what's done in other tabs isn't recorded.",
+  hovers: "You used something that only shows while the mouse is over it: playing can't bring it up, and stops there.",
+  closed: "You typed in a part of the page that add-ons can't read: that isn't recorded.",
+  typed: "You typed where there's no text field: that isn't recorded.",
+};
+
+function recordingNote(left) {
+  const { tabId, steps } = left;
+  return [
+    tabId < 0 ? "Firefox was closed since, so it can't go on: save what there is, or discard it." : "",
+    ...Object.keys(LEFT_OUT).map((what) => (left[what] ? LEFT_OUT[what] : "")),
+    steps.some((step) => step.tooLong) ? `A text of more than ${MAX_VALUE} characters isn't kept: playing stops there.` : "",
+  ].filter(Boolean).join(" ");
 }
 
 async function stopRecording({ save, name, description }) {
   await profilesReady;
   if (!recording) return { error: "Nothing is being recorded." };
   const { tabId, steps } = recording;
+  const note = recordingNote(recording);
   if (save) {
     const profile = cleanProfile({ name, description, by: "user", steps });
-    if (!profile) return { error: name?.trim() ? "Nothing was recorded but the start page." : "Give the profile a name." };
-    if (profile.steps.length < 2) return { error: "Nothing was recorded but the start page." };
+    if (!profile && !name?.trim()) return { error: "Give the profile a name." };
+    if (!profile || profile.steps.length < 2) return { error: `Nothing was recorded but the start page.${note ? ` ${note}` : ""}` };
     const stored = await storeProfile(profile);
     if (stored.error) return stored;
   }
   recording = null;
   await saveRecording();
-  setRecordingBadge(tabId, false);
-  chrome.tabs.sendMessage(tabId, { type: "record", on: false }, { frameId: 0 }).catch(() => {});
-  return { ok: true };
+  if (tabId >= 0) endRecordingIn(tabId);
+  reloadIfIdle();
+  return { ok: true, note };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!sender.tab || sender.frameId !== 0) return;
   if (msg?.type === "recordingState") {
-    profilesReady.then(() => sendResponse({ recording: recording?.tabId === sender.tab.id }));
+    profilesReady.then(() => {
+      const here = recording?.tabId === sender.tab.id;
+      sendResponse({ recording: here });
+      if (here) reconsiderTab(sender.tab.id); // (a page gone back to forgot about its questions)
+    });
     return true;
   }
   if (msg?.type === "recordStep") {
     profilesReady.then(() => {
-      if (recording?.tabId !== sender.tab.id || recording.steps.length >= MAX_STEPS) return;
+      if (recording?.tabId !== sender.tab.id) return;
       // (Unshared while it records: paused until it's shared again.)
       if (!isControlledNow(sender.tab.id)) return;
       const step = cleanStep(msg.step);
-      if (!step) return;
-      // A double-click's two clicks become the one step.
+      if (!step || recording.full) return;
+      const { steps } = recording;
+      const was = (back, action) => steps.at(-back)?.action === action && steps.at(-back).target.css === step.target.css;
+      // In place of a step before it: what that waited for, it waits for.
+      const takeOver = (old) => ["wait", "hover", "scroll"].forEach((key) => (old[key] === undefined ? delete step[key] : (step[key] = old[key])));
+      const sameField = (other) => other?.action === "fill" && ["css", "name", "type", "nth"].every((key) => other.target[key] === step.target[key]);
       if (step.action === "double_click") {
-        const last = recording.steps.at(-1);
-        if (last?.action === "left_click" && last.target.css === step.target.css) recording.steps.pop();
+        // A double-click's two clicks become the one step. (Without them, it
+        // wasn't one on this element.)
+        if (!was(1, "left_click") || !was(2, "left_click")) return;
+        takeOver(steps.splice(-2)[0]);
+      } else if (step.action === "left_click" && msg.clicks > 2 && was(1, "double_click")) {
+        // One more click in a row: not a double-click, but that many clicks.
+        takeOver(steps.at(-1));
+        steps.splice(-1, 1, step, step);
+      } else if (step.action === "fill" && sameField(steps.at(-1))) {
+        takeOver(steps.pop()); // a field filled in again: the last value is the one
+      } else if (step.action === "fill" && msg.instead && steps.at(-1)?.action === "left_click") {
+        // A checkbox's own value, not the click that changed it: played with
+        // the box as it should be already, that would change it back.
+        const click = steps.pop();
+        takeOver(click);
+        for (const key of ["answers", "questions", "onNext"]) if (click[key]) step[key] = click[key];
+      } else if (step.action === "fill" && msg.again) {
+        // An editor written in again, all of its text with it.
+        const before = steps.findLastIndex((other) => other.action === "fill" && other.target.css === step.target.css);
+        if (before > 0) steps.splice(before, 1);
+      } else if (step.action === "navigate" && steps.at(-1)?.url === step.url) {
+        return; // (noticed already: see onUpdated below)
+      } else if (step.action === "key" && steps.at(-1)?.action === "key" && /^(shift\+)?(Arrow|Space$|Home$|End$)|^\D$/.test(step.key) &&
+        steps.at(-1).key === step.key && steps.at(-1).target?.css === step.target?.css && !steps.at(-1).answers && (steps.at(-1).repeat || 1) < 100) {
+        takeOver(steps.at(-1));
+        step.repeat = (steps.pop().repeat || 1) + 1;
+      } else if (isLetter(step)) {
+        // Several in a row, or a digit: a text typed where there's no field (a
+        // PIN pad, say), which may be secret, not shortcuts.
+        const run = Date.now() - recording.typedAt < TYPING_GAP_MS ? recording.letters + 1 : 1;
+        Object.assign(recording, { typedAt: Date.now(), letters: run });
+        if (run > 2 || /\d/.test(step.key)) {
+          for (let before = run > 3 ? 0 : run - 1; before && isLetter(steps.at(-1)); before--) steps.pop();
+          Object.assign(recording, { letters: Math.max(run, 3), typed: true });
+          saveRecording();
+          return;
+        }
       }
-      // A field filled in again: the last value is the one.
-      const last = recording.steps.at(-1);
-      if (step.action === "fill" && last?.action === "fill" && last.target.css === step.target.css) recording.steps.pop();
-      recording.steps.push(step);
-      recording.lastStepAt = Date.now();
+      addStep(step);
+    });
+  }
+  // The user's answer to a question the last step led to.
+  if (msg?.type === "recordAnswer") {
+    profilesReady.then(() => {
+      const last = recording?.steps.at(-1);
+      if (recording?.tabId !== sender.tab.id || recording.full || !isControlledNow(sender.tab.id) || !ANSWERS.has(msg.answer)) return;
+      const { answers = [], questions = [], onNext = 0 } = last;
+      if (answers.length < 20) {
+        Object.assign(last, { answers: [...answers, msg.answer], questions: [...questions, text(msg.question, 200) ?? null], onNext: msg.onNext === true ? onNext + 1 : 0 });
+      }
       saveRecording();
     });
   }
+  if (msg?.type === "recordLeftOut" && Object.hasOwn(LEFT_OUT, msg.what)) profilesReady.then(() => leaveOut(sender.tab.id, msg.what));
 });
 
-// A page the user opened (the address bar, a bookmark), not one a recorded
-// step loaded.
-chrome.tabs.onUpdated.addListener((tabId, info) => {
-  if (!info.url || recording?.tabId !== tabId || !isControlledNow(tabId)) return;
-  if (Date.now() - recording.lastStepAt < NAVIGATION_AFTER_STEP_MS) return;
-  if (!/^https?:\/\//i.test(info.url) || recording.steps.at(-1)?.url === info.url) return;
-  if (recording.steps.length >= MAX_STEPS) return;
-  recording.steps.push({ action: "navigate", url: info.url });
-  recording.lastStepAt = Date.now();
+function leaveOut(tabId, what) {
+  if (recording?.tabId !== tabId || recording[what] || !isControlledNow(tabId)) return;
+  recording[what] = true;
   saveRecording();
+}
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.openerTabId !== undefined && !/^about:(newtab|home)/.test(tab.url || "")) profilesReady.then(() => leaveOut(tab.openerTabId, "newTab"));
+});
+
+const isLetter = (step) => step?.action === "key" && [...(step.key || "")].length === 1;
+
+function addStep(step) {
+  if (recording.steps.length < MAX_STEPS) recording.steps.push(step);
+  else recording.full = true;
+  saveRecording();
+}
+
+// A page the user opened (the address bar, a bookmark), not one that a page
+// loaded (a link, a form sent, however slow) or an address an app gave itself:
+// Firefox names no page that asked for it. It tells of the request and of the
+// tab's new address in either order.
+let opening = null; // the address the recorded tab is loading for the user
+let arrived = null; // { url, at }: the address it went to last
+const REQUEST_TOLD_MS = 3000;
+const withoutHash = (url) => url.replace(/#.*$/, "");
+chrome.webRequest.onBeforeRequest.addListener((details) => {
+  if (details.tabId !== recording?.tabId) return;
+  opening = details.originUrl ? null : withoutHash(details.url);
+  if (opening && arrived && withoutHash(arrived.url) === opening && Date.now() - arrived.at < REQUEST_TOLD_MS) addOpened(arrived.url);
+}, { urls: ["<all_urls>"], types: ["main_frame"] });
+
+function addOpened(url) {
+  opening = arrived = null;
+  if (!isControlledNow(recording.tabId) || recording.steps.at(-1)?.url === url) return;
+  addStep({ action: "navigate", url });
+}
+
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (recording?.tabId !== tabId) return;
+  // (Firefox takes a tab's badge off with every page it loads.)
+  if (info.status || info.url) setRecordingBadge(tabId, true);
+  if (!info.url) return;
+  arrived = { url: info.url, at: Date.now() };
+  if (opening === withoutHash(info.url)) addOpened(info.url);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -238,18 +432,28 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // --- What Claude did (for record_profile's save) ---
 
-// The focused element, where type and key go: { anchor, sensitive? }.
+// The focused element, where type and key go: { anchor, empty, sensitive? },
+// and wait (see waitedFor in content.js).
 function focusAnchor(tabId) {
   return sendContentMessage(tabId, { type: "anchorOfFocus" }, 2000).catch(() => null);
 }
 
-// After a tool that set request.profileStep went well (see runInTab).
-function noteClaudeStep(tabId, request) {
-  const step = cleanStep(request.profileStep);
-  if (!step) return;
-  profilesReady.then(async () => {
-    const url = (await chrome.tabs.get(tabId).catch(() => null))?.url || "";
-    const list = [...(claudeSteps.get(tabId) || []), { session: request.session, url, step }].slice(-MAX_CLAUDE_STEPS);
+// After a tool that set request.profileStep went well (see runInTab), or one
+// that acted in a frame (request.frameStep) or dragged something (dragStep),
+// which profiles don't keep. `url` is the page it was done on.
+function noteClaudeStep(tabId, request, url = "") {
+  const asked = request.dialogAnswers || [];
+  const step = cleanStep(request.profileStep && {
+    ...request.profileStep,
+    answers: asked.map((d) => d.answer),
+    questions: asked.map((d) => d.question),
+    onNext: asked.length - 1 - asked.findLastIndex((d) => withoutHash(d.url) === withoutHash(url)),
+  });
+  if (!step && !request.frameStep && !request.dragStep) return;
+  profilesReady.then(() => {
+    const all = [...(claudeSteps.get(tabId) || []), { session: request.session, url, step, ...(request.dragStep ? { drag: true } : {}), ...(step && request.profileStep.back ? { back: true } : {}) }];
+    const list = all.slice(-MAX_CLAUDE_STEPS);
+    if (list.length < all.length) list[0] = { ...list[0], cut: true };
     claudeSteps.set(tabId, list);
     saveClaudeSteps();
   });
@@ -257,17 +461,28 @@ function noteClaudeStep(tabId, request) {
 
 // --- Playing ---
 
-// The element a step is for, as a ref: waits for it to appear.
-async function findStep(tabId, anchor, request) {
+// The element a step is for, as a ref: waits for it to appear. One that came
+// up as the user pointed at something or scrolled, and isn't there now, is
+// brought up the same way.
+async function findStep(tabId, step, request, control) {
+  const anchor = step.target;
   const until = Math.min(Date.now() + STEP_WAIT_MS, request.deadline - 2000);
   let last = null;
+  let looked = 0;
   while (Date.now() < until) {
     const reason = stopReason(tabId, request);
     if (reason) return { error: reason };
     const left = until - Date.now();
-    const resp = await sendContentMessage(tabId, { type: "findAnchor", anchor, waitMs: Math.min(left, 2000) }, left + 1000).catch(() => null);
-    if (resp?.ref) return { ref: resp.ref };
+    const bring = step.scroll || (step.hover && !looked);
+    const resp = await sendContentMessage(tabId, { type: "findAnchor", anchor, waitMs: Math.min(left, bring ? 700 : 2000) }, left + 1000).catch(() => null);
+    if (resp?.ref) return { ref: resp.ref, state: resp.state };
     last = resp?.error || last;
+    // (Again and again for a list that loads more at its end.)
+    if (step.scroll) await sendContentMessage(tabId, { type: "scrollFor", anchor: step.scroll.target, top: step.scroll.top }, 2000).catch(() => null);
+    if (step.hover && !looked++) {
+      const over = await sendContentMessage(tabId, { type: "findAnchor", anchor: step.hover, waitMs: 0 }, 2000).catch(() => null);
+      if (over?.ref) await toolHandlers.computer({ tabId, action: "hover", ref: over.ref }, control, request).catch(() => null);
+    }
     // (Not at once again: the page may be loading, its script not there yet,
     // or it answered before waiting.)
     await waitFor(request, Math.min(300, until - Date.now()));
@@ -277,52 +492,127 @@ async function findStep(tabId, anchor, request) {
 
 const firstText = (result) => result?.content?.find((item) => item.type === "text")?.text || "";
 
+const nextPageAnswers = new Map(); // tabId -> { answers, until }: for the questions of the page a step leads to
+
 // Runs a profile's steps in a tab, as the tools would, and says how far it
-// got: { done } or { done, stoppedAt, why, needsUser? }.
-async function playProfile(profile, tabId, request, control, values = {}) {
-  const valueFor = (value) => (Object.hasOwn(values, value) ? String(values[value]) : value);
+// got: { done } or { done, stoppedAt, why, needsUser? }. `values`: a step's
+// place in the profile -> the value to use there (see givenValues).
+async function playProfile(profile, tabId, request, control, values = new Map()) {
   const steps = profile.steps;
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
+  request.playing = true; // (see form_input)
+  let armed = false;
+  let actedAt = 0; // when the step before was done; 0 if it had nothing to do
+  // The page's questions get the answers they got when this was recorded:
+  // here, or on the page the step leads to (see the pageStarted listener).
+  const setAnswers = async ({ answers = [], questions = [], onNext = 0 } = {}) => {
+    if (!answers.length && !armed) return;
+    armed = answers.length > 0;
+    const list = answers.map((answer, i) => ({ accept: answer === "ok", promptText: null, question: questions[i] ?? null }));
+    const until = armed ? Date.now() + 2 * STEP_WAIT_MS : 0;
+    const later = onNext ? list.splice(-onNext) : [];
+    if (later.length) nextPageAnswers.set(tabId, { answers: later, until });
+    else nextPageAnswers.delete(tabId);
+    await callPageHooks(tabId, {
+      nextAnswer: armed ? list : null,
+      answerUntil: Math.max(until, dialogDeadline(tabId, control.kind)),
+      report: false,
+    }, 0);
+  };
+  // Before a step: the page gets as long to answer the step before as it
+  // took when this was recorded, and until it has changed (but not forever).
+  // What it shows until then may be the old. took: "page", if a new page came.
+  const letPageReact = async (took) => {
+    if (!took || !actedAt) return;
+    const newPage = took === "page";
+    const until = Math.min(actedAt + (newPage ? MAX_REACTION_MS : Math.min(2 * took + 2000, MAX_REACTION_MS)), request.deadline - 2000);
+    await waitFor(request, newPage ? 0 : Math.min(actedAt + took, until) - Date.now());
+    while (Date.now() < until && !stopReason(tabId, request)) {
+      const seen = await sendContentMessage(tabId, { type: "pageChanged", newPage }, 2000).catch(() => null);
+      if (seen?.changed) return;
+      await waitFor(request, 150);
+    }
+  };
+  try {
+    for (let i = 0; i < steps.length; i++) {
+      const why = await playStep(steps[i], i);
+      if (why) return { done: i, stoppedAt: i, ...(typeof why === "string" ? { why } : why) };
+    }
+    return { done: steps.length };
+  } finally {
+    await setAnswers();
+  }
+
+  // Resolves to why it stops there (or { why, needsUser }), or null.
+  async function playStep(step, i) {
     const reason = stopReason(tabId, request);
-    if (reason) return { done: i, stoppedAt: i, why: reason };
+    if (reason) return reason;
     request.onStep?.(i, steps.length);
     // A site the user blocked is Claude's to keep away from, not the user's.
     if (!request.playbackTab) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       const blocked = tab && blockedSiteOf(tab.url);
-      if (blocked) return { done: i, stoppedAt: i, why: blockedSiteText(blocked, tabId).replace(/^Error: /, "") };
+      if (blocked) return blockedSiteText(blocked, tabId).replace(/^Error: /, "");
     }
+    if (step.sensitive || step.answers?.includes("text")) {
+      return { needsUser: true, why: `this step needs the user's own input (${describeStep(step)}), which profiles don't keep` };
+    }
+    if (step.tooLong) return `this step's text is too long to be kept in a profile (${describeStep(step)})`;
     let result = null;
-    if (step.action === "navigate") {
-      result = await toolHandlers.navigate({ tabId, url: step.url }, control, request);
-    } else {
-      if ((step.action === "fill" || step.action === "type") && step.sensitive) {
-        return { done: i, stoppedAt: i, needsUser: true, why: `this step needs the user's own input (${describeStep(step)}), which profiles don't keep` };
-      }
+    request.fellShort = null;
+    try {
       let ref = null;
+      await letPageReact(step.wait);
       if (step.target) {
-        const found = await findStep(tabId, step.target, request);
-        if (found.error) return { done: i, stoppedAt: i, why: found.error };
+        const found = await findStep(tabId, step, request, control);
+        if (found.error) return found.error;
         ref = found.ref;
+        // (A switch that's as it should be already.)
+        if (step.state && found.state === step.state) {
+          actedAt = 0;
+          return null;
+        }
       }
-      if (CLICK_STEPS.has(step.action)) {
-        result = await toolHandlers.computer({ tabId, action: step.action, ref }, control, request);
+      await setAnswers(step);
+      if (step.action === "navigate") {
+        result = await toolHandlers.navigate({ tabId, url: step.url }, control, request);
+      } else if (CLICK_STEPS.has(step.action)) {
+        result = await toolHandlers.computer({ tabId, action: step.action, ref, spot: step.spot, ...(step.modifiers ? { modifiers: step.modifiers } : {}) }, control, request);
       } else if (step.action === "fill") {
-        result = await toolHandlers.form_input({ tabId, ref, value: valueFor(step.value) }, control, request);
+        result = await toolHandlers.form_input({ tabId, ref, value: values.get(i) ?? step.values ?? step.value }, control, request);
       } else {
+        if (/^(shift\+)?Arrow/.test(step.key) && steps[i - 1]?.action === "fill") await waitFor(request, LIST_WAIT_MS);
         // Typing and keys go to the focused element: the step's own.
-        if (ref) await sendContentMessage(tabId, { type: "focusRef", ref }, 2000).catch(() => null);
+        const focused = ref && await sendContentMessage(tabId, { type: "focusRef", ref, afresh: step.empty === true }, 2000).catch(() => null);
+        if (focused?.error) return focused.error;
         result = step.action === "type"
-          ? await toolHandlers.computer({ tabId, action: "type", text: valueFor(step.text) }, control, request)
+          ? await toolHandlers.computer({ tabId, action: "type", text: values.get(i) ?? step.text }, control, request)
           : await toolHandlers.computer({ tabId, action: "key", text: step.key, ...(step.repeat ? { repeat: step.repeat } : {}) }, control, request);
       }
+    } catch (err) {
+      return errorText(err).replace(/\.$/, "");
     }
-    if (result?.isError || /^Typed the first \d+ of|^Pressed \d+ of \d+ keys, then stopped/.test(firstText(result))) {
-      return { done: i, stoppedAt: i, why: firstText(result).replace(/^Error: /, "") || "it failed" };
+    actedAt = Date.now();
+    if (result?.isError) return firstText(result).replace(/^Error: /, "") || "it failed";
+    return request.fellShort || (await askedMore(step));
+  }
+
+  // The questions a step led to: whether one got Cancel that the recording has
+  // no answer for. (Those Claude is told about after the call as usual.)
+  async function askedMore(step) {
+    let cancels = (step.answers || []).filter((answer) => answer === "cancel").length;
+    const until = Date.now() + (step.onNext ? STEP_WAIT_MS : step.answers ? QUESTION_WAIT_MS : 0);
+    for (;;) {
+      const seen = await callPageHooks(tabId, {});
+      for (const dialog of seen?.dialogs || []) {
+        (request.dialogs ||= []).push(dialog);
+        if (dialog.unasked === true || (dialog.answer === "Cancel" && --cancels < 0)) {
+          return `the page asked "${redactString(String(dialog.message ?? "").slice(0, 200))}", which the profile has no answer for, and got Cancel`;
+        }
+      }
+      if (!(seen?.waiting || nextPageAnswers.has(tabId)) || Date.now() >= until || stopReason(tabId, request)) return null;
+      await waitFor(request, 200);
     }
   }
-  return { done: steps.length };
 }
 
 function playedText(profile, outcome) {
@@ -369,6 +659,7 @@ async function playForUser(profileId, tabId) {
       clearInterval(keepGlowing);
       userPlaybacks.delete(tabId);
       setGlow(tabId, "remove");
+      reloadIfIdle();
     }
     lastUserPlay.set(tabId, { name: profile.name, text: request.stoppedByUser ? `Stopped "${profile.name}".` : playedForUser(profile, outcome), at: Date.now() });
   })();
@@ -391,6 +682,67 @@ function playedForUser(profile, outcome) {
 
 // --- record_profile (the tool) ---
 
+// How a value is shown to Claude: cut if it's long. Claude can name it by that.
+const shortValue = (value) => (value.length > 40 ? `${value.slice(0, 40)}…` : value);
+
+// The values a profile fills in, by the field: [{ value, label, steps }],
+// steps being their places in the profile. Fields called the same are
+// numbered.
+function valuesOf(profile) {
+  const fields = []; // { is, label }
+  const values = [];
+  profile.steps.forEach((step, i) => {
+    const value = step.action === "fill" ? step.value : step.action === "type" ? step.text : "";
+    if (!value) return;
+    const { target } = step;
+    const is = JSON.stringify([target.css, target.name, target.type, target.nth]);
+    let field = fields.find((f) => f.is === is);
+    if (!field) {
+      const name = (target.name || target.text || target.role || target.tag).slice(0, 60);
+      const others = fields.filter((f) => f.name === name).length;
+      field = { is, name, label: others ? `${name} #${others + 1}` : name };
+      fields.push(field);
+    }
+    const known = values.find((v) => v.label === field.label && v.value === value);
+    if (known) known.steps.push(i);
+    else values.push({ value, label: field.label, steps: [i] });
+  });
+  return values;
+}
+
+// The names a value goes by, the first that means it alone being the one
+// Claude is told.
+const VALUE_NAMES = [
+  ({ value }) => value,
+  ({ value }) => shortValue(value),
+  ({ value, label }) => `${label}: ${value}`,
+  ({ value, label }) => `${label}: ${shortValue(value)}`,
+];
+function valueName(entry, all) {
+  const [whole, short, named, namedShort] = VALUE_NAMES;
+  const alone = [short, whole, namedShort].find((nameOf) => all.filter((other) => nameOf(other) === nameOf(entry)).length === 1);
+  return (alone || named)(entry);
+}
+
+// Claude's `values`, by the recorded value (or "Field: value", if several
+// fields hold it): { given: the steps' places -> the new value }, or
+// { error } if one names no value of the profile, or could mean several.
+function givenValues(profile, values) {
+  const recorded = valuesOf(profile);
+  const given = new Map();
+  const unknown = [];
+  for (const [name, value] of Object.entries(values)) {
+    const meant = VALUE_NAMES.map((nameOf) => recorded.filter((entry) => nameOf(entry) === name)).find((found) => found.length) || [];
+    if (meant.length === 1) meant[0].steps.forEach((i) => given.set(i, String(value)));
+    else unknown.push(name);
+  }
+  if (!unknown.length) return { given };
+  const shown = recorded.map((entry) => JSON.stringify(valueName(entry, recorded)));
+  return {
+    error: `Error: nothing was played: ${unknown.map((name) => JSON.stringify(name)).join(", ")} in values isn't one value that "${profile.name}" fills in. ${shown.length ? `Name them exactly like this: ${shown.join(", ")}.` : "It fills in none."}`,
+  };
+}
+
 toolHandlers.record_profile = async function (args, control, request) {
   await profilesReady;
   const profiles = await readProfiles();
@@ -398,9 +750,9 @@ toolHandlers.record_profile = async function (args, control, request) {
     case "list": {
       if (!profiles.length) return textResult("No profiles saved yet. The user records one with the add-on's toolbar button (Record, then Stop); you can save one with action \"save\".");
       const lines = profiles.map((p) => {
-        const values = p.steps.flatMap((s) => (s.action === "fill" ? [s.value] : s.action === "type" && s.text ? [s.text] : [])).filter(Boolean);
-        const valuesNote = values.length ? `; values it fills in: ${values.slice(0, 8).map((v) => JSON.stringify(v.slice(0, 40))).join(", ")}` : "";
-        const own = p.steps.some((s) => s.sensitive) ? "; needs the user for a password or code" : "";
+        const values = valuesOf(p);
+        const valuesNote = values.length ? `; values it fills in: ${values.slice(0, 8).map((v) => `${JSON.stringify(shortValue(v.value))} (${v.label})`).join(", ")}${values.length > 8 ? ` and ${values.length - 8} more` : ""}` : "";
+        const own = p.steps.some((s) => s.sensitive) ? "; needs the user for a password, code, file or the like" : "";
         return `- "${p.name}" (${p.by === "user" ? "recorded by the user" : "saved by Claude"}, ${p.steps.length} steps, starts at ${hostOf(startUrlOf(p)) || "the current page"}${valuesNote}${own})${p.description ? `: ${p.description}` : ""}`;
       });
       return textResult(`Profiles (${profiles.length}):\n${lines.join("\n")}`);
@@ -411,9 +763,11 @@ toolHandlers.record_profile = async function (args, control, request) {
       if (!profile) {
         return errorResult(`Error: there's no profile called "${name}". ${profiles.length ? `The profiles: ${profiles.map((p) => `"${p.name}"`).join(", ")}.` : "There are none yet."}`);
       }
-      const values = args.values && typeof args.values === "object" ? args.values : {};
-      const outcome = await playProfile(profile, args.tabId, request, control, values);
+      const { given, error } = givenValues(profile, args.values && typeof args.values === "object" ? args.values : {});
+      if (error) return errorResult(error);
+      const outcome = await playProfile(profile, args.tabId, request, control, given);
       request.profileStep = null; // (its last step isn't one of Claude's own to save)
+      request.frameStep = false;
       if (request.stoppedByUser) throw new Error("the user pressed Stop");
       const textOut = playedText(profile, outcome);
       return outcome.stoppedAt === undefined ? textResult(textOut) : errorResult(textOut);
@@ -424,11 +778,17 @@ toolHandlers.record_profile = async function (args, control, request) {
       const mine = (claudeSteps.get(args.tabId) || []).filter((e) => e.session === request.session);
       // From the last page Claude went to with navigate; before any, the
       // page the first step was on.
-      const from = mine.findLastIndex((e) => e.step.action === "navigate");
-      const kept = mine.slice(Math.max(from, 0));
+      const from = mine.findLastIndex((e) => e.step?.action === "navigate" && !e.back);
+      const done = mine.slice(Math.max(from, 0));
+      const kept = done.filter((e) => e.step);
+      const drags = done.filter((e) => e.drag).length;
+      const dragsNote = drags ? ` You dragged something ${drags === 1 ? "once" : `${drags} times`}, which profiles don't keep.` : "";
+      const inFrames = done.length - kept.length - drags;
+      const framesNote = inFrames ? ` ${inFrames} of your actions ${inFrames === 1 ? "was" : "were"} inside a frame of the page, which profiles don't keep.` : "";
       if (!kept.length || (kept.length === 1 && kept[0].step.action === "navigate")) {
-        return errorResult(`Error: nothing to save: you haven't clicked, typed or filled in anything in tab ${args.tabId} in this conversation${from >= 0 ? " since your last navigate there" : ""}.`);
+        return errorResult(`Error: nothing to save: you haven't clicked, typed or filled in anything in tab ${args.tabId} in this conversation${from >= 0 ? " since your last navigate there" : ""}.${framesNote}${dragsNote}`);
       }
+      const cutNote = from < 0 && claudeSteps.get(args.tabId)[0].cut ? ` Only your last ${MAX_CLAUDE_STEPS} actions in the tab are remembered, so the beginning is missing.` : "";
       const steps = kept.map((e) => e.step);
       if (steps[0].action !== "navigate" && /^https?:\/\//i.test(kept[0].url)) steps.unshift({ action: "navigate", url: kept[0].url });
       const profile = cleanProfile({ name, description: args.description, by: "claude", steps });
@@ -436,7 +796,9 @@ toolHandlers.record_profile = async function (args, control, request) {
       const stored = await storeProfile(profile);
       if (stored.error) return errorResult(`Error: ${stored.error}`);
       const listing = profile.steps.map((s, i) => `${i + 1}. ${describeStep(s)}`).join("\n");
-      return textResult(`${stored.replaced ? "Replaced" : "Saved"} the profile "${profile.name}" (${profile.steps.length} steps):\n${listing}`);
+      const longNote = profile.steps.some((s) => s.tooLong) ? ` A text of more than ${MAX_VALUE} characters isn't kept, and playing stops there.` : "";
+      const missing = cutNote || framesNote || dragsNote || longNote ? `\n\nIt's incomplete:${cutNote}${framesNote}${dragsNote}${longNote} Tell the user; when you play it, do the missing part by hand.` : "";
+      return textResult(`${stored.replaced ? "Replaced" : "Saved"} the profile "${profile.name}" (${profile.steps.length} steps):\n${listing}${missing}`);
     }
     default:
       return errorResult(`Error: action must be "list", "play" or "save".`);
@@ -460,7 +822,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const playing = tab && userPlaybacks.get(tab.id);
         return {
           tab: tab ? { id: tab.id, url: tab.url || "", title: tab.title || "", claude: isControlledNow(tab.id), shared: sharedTabs.has(tab.id) && !ownTabs.has(tab.id), shareable: isShareableUrl(tab.url) } : null,
-          recording: recording ? { tabId: recording.tabId, steps: recording.steps.length, here: recording.tabId === tab?.id, paused: !isControlledNow(recording.tabId) } : null,
+          recording: recording ? { tabId: recording.tabId, steps: recording.steps.length, here: recording.tabId === tab?.id, paused: !isControlledNow(recording.tabId), note: recordingNote(recording) } : null,
           playing: playing ? playing.progress : null,
           lastPlay: tab ? lastUserPlay.get(tab.id) || null : null,
           profiles: profiles.map((p) => ({ id: p.id, name: p.name, description: p.description, by: p.by, created: p.created, steps: p.steps.length, start: hostOf(startUrlOf(p)) })),

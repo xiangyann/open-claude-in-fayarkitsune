@@ -59,7 +59,9 @@ function extensionFor(port, dir) {
   return dir;
 }
 
-export async function startFirefox({ port }) {
+// prompts: true, the pages' own dialogs stay open until browser.answer
+// (otherwise they're dismissed).
+export async function startFirefox({ port, prompts = false }) {
   const exe = findFirefox();
   if (!exe) throw new Error("no Firefox found (set FIREFOX to its path)");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "fayar-test-firefox-"));
@@ -125,7 +127,7 @@ export async function startFirefox({ port }) {
     ws.send(JSON.stringify({ id, method, params }));
   });
 
-  await send("session.new", { capabilities: {} });
+  await send("session.new", { capabilities: prompts ? { alwaysMatch: { unhandledPromptBehavior: { default: "ignore" } } } : {} });
   await send("webExtension.install", { extensionData: { type: "path", path: path.resolve(extension) } });
 
   const evaluate = async (context, expression) => {
@@ -195,10 +197,12 @@ export async function startFirefox({ port }) {
       await send("input.setFiles", { context, element: { sharedId: nodes[0].sharedId }, files });
     },
     // Real clicks and keys.
-    async click(context, x, y, { count = 1, button = 0 } = {}) {
+    async click(context, x, y, { count = 1, button = 0, held = [] } = {}) {
       const actions = [{ type: "pointerMove", x: Math.round(x), y: Math.round(y) }];
       for (let i = 0; i < count; i++) actions.push({ type: "pointerDown", button }, { type: "pointerUp", button });
       try {
+        const keys = (type) => held.map((value) => ({ type, value }));
+        if (held.length) await send("input.performActions", { context, actions: [{ type: "key", id: "keys", actions: keys("keyDown") }] });
         await send("input.performActions", { context, actions: [{ type: "pointer", id: "mouse", actions }] });
         await send("input.releaseActions", { context });
       } catch (err) {
@@ -215,9 +219,23 @@ export async function startFirefox({ port }) {
       await send("input.performActions", { context, actions: [{ type: "pointer", id: "mouse", actions: [{ type: "pointerMove", x: from[0], y: from[1] }, { type: "pointerDown", button: 0 }, ...steps, { type: "pointerUp", button: 0 }] }] });
       await send("input.releaseActions", { context });
     },
-    async type(context, text) {
+    // held: keys (KEY) held down meanwhile.
+    async type(context, text, { held = [] } = {}) {
       const actions = [...text].flatMap((value) => [{ type: "keyDown", value }, { type: "keyUp", value }]);
-      await send("input.performActions", { context, actions: [{ type: "key", id: "keys", actions }] });
+      const down = held.map((value) => ({ type: "keyDown", value }));
+      const up = held.map((value) => ({ type: "keyUp", value }));
+      await send("input.performActions", { context, actions: [{ type: "key", id: "keys", actions: [...down, ...actions, ...up] }] });
+    },
+    // Answers the page's open alert, confirm or prompt, waiting for it.
+    async answer(context, accept, userText) {
+      for (const end = Date.now() + 5000; ;) {
+        try {
+          return await send("browsingContext.handleUserPrompt", { context, accept, ...(userText === undefined ? {} : { userText }) });
+        } catch (err) {
+          if (Date.now() > end) throw err;
+          await sleep(50);
+        }
+      }
     },
     async stop() {
       const gone = new Promise((resolve) => child.once("exit", resolve));
@@ -238,4 +256,4 @@ export async function startFirefox({ port }) {
   };
   return browser;
 }
-export const KEY = { Enter: "\uE007", Escape: "\uE00C", Tab: "\uE004" };
+export const KEY = { Enter: "\uE007", Escape: "\uE00C", Tab: "\uE004", Shift: "\uE008", Control: "\uE009", Down: "\uE015" };

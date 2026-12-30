@@ -70,6 +70,15 @@
     </div>
 
     <p><button id="save">Save</button><span id="saved" hidden>Saved.</span></p>
+
+    <h2 class="part" id="profiles">Profiles</h2>
+    <div class="card">
+      <h2>Import</h2>
+      <p class="hint">Adds the profiles in a file that the toolbar popup exported. Those whose name you already have are skipped.</p>
+      <button id="import">Choose a file…</button>
+      <input id="file" type="file" accept="application/json,.json" hidden>
+      <p id="imported" class="hint" hidden></p>
+    </div>
   </main>
   <script src="lib/blocked-sites.js"></script>
   <script src="lib/headless-setting.js"></script>
