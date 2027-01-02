@@ -21,6 +21,16 @@
               "strict_min_version": "153.0"
             }
           }
+        },
+        {
+          "version": "2.2.1",
+          "update_link": "https://github.com/xiangyann/open-claude-in-fayarkitsune/releases/download/v2.2.1/claude-mcp-in-fayar-kitsune-2.2.1.xpi",
+          "update_hash": "sha256:0d25d630ade529b8c936404935148340d488002549ff07a23c09bbdf6e597e78",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "153.0"
+            }
+          }
         }
       ]
     }
