@@ -169,6 +169,10 @@ function world() {
   w.journal.set("new", { tool: "navigate", state: "started", at: now });
   check("pruneJournal: > 2 min goes, returns true", w.ctx.pruneJournal() === true && same([...w.journal.keys()], ["edge", "new"]));
   check("pruneJournal: nothing to prune: false", w.ctx.pruneJournal() === false);
+  w.journal.set("long", { tool: "record_profile", state: "started", at: now - 11 * 60 * 1000 });
+  w.journal.set("longer", { tool: "record_profile", state: "started", at: now - 12 * 60 * 1000 - 1 });
+  check("pruneJournal: one that started stays as long as it may be sent again", w.ctx.pruneJournal() === true && same([...w.journal.keys()], ["edge", "new", "long"]), show([...w.journal.keys()]));
+  w.journal.delete("long");
   w.journal.set("old2", { at: now - 10 * 60 * 1000 });
   w.journal.set("new2", { at: now });
   check("pruneJournal: an old entry before a new one still reports true", w.ctx.pruneJournal() === true && !w.journal.has("old2"));

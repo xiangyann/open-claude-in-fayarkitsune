@@ -398,7 +398,8 @@ async function world(opts = {}) {
   check("save: another conversation's steps and unknown steps left out", !JSON.stringify(saved).includes("Other") && !JSON.stringify(saved).includes("evil") && !JSON.stringify(saved).includes("javascript:"));
   check("save: a password field: kept as 'sensitive', no value", saved?.steps[3]?.sensitive === true && !("value" in saved.steps[3]));
   check("save: by Claude, with name and description", saved?.by === "claude" && saved.name === "Search socks" && saved.description === "Searches the shop");
-  check("save: answer lists the steps", /^Saved the profile "Search socks" \(4 steps\):\n1\. go to https:\/\/shop\.example\/\n2\. fill in textbox "Query"\n3\. press Enter in textbox "Query"\n4\. fill in textbox "Password" \(the user's own input\)$/.test(answerText(m)), answerText(m));
+  check("save: answer lists the steps", /^Saved the profile "Search socks" \(4 steps\):\n1\. go to https:\/\/shop\.example\/\n2\. fill in textbox "Query"\n3\. press Enter in textbox "Query"\n4\. fill in textbox "Password" \(the user's own input\)\n/.test(answerText(m)), answerText(m));
+  check("save: ... and how many actions no step could be made of", /It's incomplete: 2 of your actions \(.*\) couldn't be kept\. Tell the user/.test(answerText(m)), answerText(m));
   m = await w.ask("record_profile", { action: "save", tabId: 1, name: "search SOCKS " });
   check("save: same name (any case) by Claude: replaced", /^Replaced the profile/.test(answerText(m)) && w.local.data.profiles.length === 1, answerText(m));
 
@@ -555,6 +556,17 @@ async function world(opts = {}) {
   focus = { anchor: box };
   await w.ask("computer", { tabId: 1, action: "key", text: "a b" }, 3000);
   check("key: ...and any in another field", last()?.key === "a b", show(last()));
+  // A page that takes the keys itself: a PIN pad.
+  for (const [pad, keys] of [[{}, "4 8 2 1"], [{}, "7"], [{}, "p i n"], [{ anchor: { role: "button", name: "OK", tag: "button", css: "#ok" }, field: false }, "4 8"]]) {
+    focus = pad;
+    await w.ask("computer", { tabId: 1, action: "key", text: keys }, 3000);
+    const entry = w.p.claudeSteps.get(1).at(-1);
+    check(`key: "${keys}" outside a field isn't kept`, (pad.anchor ? entry.step?.sensitive === true : entry.lost === true) && !JSON.stringify(entry).includes(keys), show(entry));
+  }
+  focus = {};
+  await w.ask("computer", { tabId: 1, action: "key", text: "g i ArrowDown" }, 3000);
+  check("key: ... a shortcut is", last()?.key === "g i ArrowDown", show(last()));
+  focus = { anchor: box };
   // Typed on from an ordinary field into a password.
   let typed = 0;
   w.page((tabId, msg) => (msg.type === "typeChar" ? { inserted: true, editable: true, ...(++typed > 4 ? { sensitive: true } : {}) } : msg.type === "dispatchKeyEvent" && msg.key === "z" ? { sensitive: true } : undefined));
@@ -878,6 +890,357 @@ async function world(opts = {}) {
   r = await w.message({ type: "profiles:state" }, w.fromPopup);
   check("user play: a password step -> the user is told to do it themselves, no Claude wording",
     /^Stopped "Sign in" at step 1 of 1: .*needs your own input, which profiles don't keep\. Do it yourself, then the rest\.$/.test(r?.lastPlay?.text || "") && !/request_user_action|screenshot/.test(r.lastPlay.text), show(r?.lastPlay));
+}
+
+// ================================================================ profiles: two things at once, other tabs
+{
+  const w = await world({ own: [1, 9] });
+  const target = (name) => ({ role: "button", name, tag: "button", css: `#${name}` });
+  const profile = (id, name, steps) => ({ id, name, by: "user", created: 1, steps });
+  const state = async () => w.message({ type: "profiles:state" }, w.fromPopup);
+  w.ctx.chrome.tabs.query = async () => [{ ...w.tabs.get(1) }];
+  const clicks = [];
+  let found = () => ({ ref: "ref_ab_1" });
+  w.page((tabId, msg) => {
+    if (msg.type === "findAnchor") return found(tabId, msg);
+    if (msg.type === "setFormValue") clicks.push([tabId, msg.value]);
+    if (msg.type === "setFormValue") return { result: { success: true, value: msg.value, anchor: target("x") } };
+    if (msg.type === "pageChanged") return { changed: true };
+  });
+  const fill = (name, value) => ({ action: "fill", target: target(name), value });
+
+  // Play pressed twice.
+  w.local.data.profiles = [profile("p1", "Twice", [fill("a", "1"), fill("b", "2")])];
+  const both = [w.message({ type: "profiles:play", id: "p1", tabId: 1 }, w.fromPopup), w.message({ type: "profiles:play", id: "p1", tabId: 1 }, w.fromPopup)];
+  const answers = await Promise.all(both);
+  await w.settle(1000);
+  check("Play pressed twice: played once", answers.filter((a) => a?.ok).length === 1 && answers.some((a) => /already playing/.test(a?.error)) && same(clicks, [[1, "1"], [1, "2"]]), `${show(answers)} ${show(clicks)}`);
+  let r = await w.message({ type: "profiles:play", id: "gone", tabId: 1 }, w.fromPopup);
+  check("one that can't start doesn't keep the tab", /gone/.test(r?.error) && !w.p.userPlaybacks.size, show(r));
+  await w.message({ type: "profiles:stopPlaying", tabId: 1 }, w.fromPopup);
+  check("the popup's Stop after it's over: nothing is kept for Claude's next call", !w.p.stoppedTabs.size);
+
+  // A site the user blocked comes up between looking for the element and acting.
+  w.ctx.chrome.storage.onChanged.emit({ blockedSites: { newValue: { domains: ["bank.example"] } } }, "local");
+  clicks.length = 0;
+  found = () => {
+    w.tabs.get(1).url = "https://bank.example/";
+    return { ref: "ref_ab_1" };
+  };
+  let m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Twice" }, 2000);
+  check("a blocked site that comes up during a step: stops before acting there", isErr(m) && /Stopped "Twice" at step 1 of 2: .*bank\.example/.test(answerText(m)) && !clicks.length, `${answerText(m)} ${show(clicks)}`);
+  w.ctx.chrome.storage.onChanged.emit({ blockedSites: { newValue: {} } }, "local");
+  w.tabs.get(1).url = "https://example.com/";
+  found = () => ({ ref: "ref_ab_1" });
+
+  // Changes at the same moment.
+  await Promise.all(["A", "B", "C"].map((name) => w.ctx.storeProfile(w.ctx.cleanProfile(profile("", name, [fill("a", "1")])))).concat(w.message({ type: "profiles:delete", id: "p1" }, w.fromPopup)));
+  check("profiles saved and deleted at the same moment: every change is kept", same(w.local.data.profiles.map((p) => p.name).sort(), ["A", "B", "C"]), show(w.local.data.profiles.map((p) => p.name)));
+  const { get } = w.local;
+  w.local.get = async () => { throw new Error("disk"); };
+  const failed = await w.ctx.storeProfile(w.ctx.cleanProfile(profile("", "D", [fill("a", "1")]))).then(() => null, (err) => err);
+  w.local.get = get;
+  check("a list that can't be read isn't written over", failed && w.local.data.profiles.length === 3, show(w.local.data.profiles.length));
+
+  // A name the user has already.
+  const record = async () => {
+    await w.message({ type: "profiles:record", tabId: 1 }, w.fromPopup);
+    await w.message({ type: "recordStep", step: { action: "left_click", target: target("new") } }, w.fromPage(1));
+  };
+  const save = (extra) => w.message({ type: "profiles:stopRecording", save: true, name: " a", ...extra }, w.fromPopup);
+  const stored = () => w.local.data.profiles.find((p) => p.name.toLowerCase() === "a");
+  await record();
+  r = await save();
+  check("a recording under a name the user has: asked first, nothing replaced", r?.clash === true && /already have a profile called "a"\. Save again to replace it/.test(r.error) && stored().steps[0].action === "fill" && (await state()).recording, show(r));
+  r = await save({ replace: true });
+  check("... saved again: replaced", r?.ok && stored().steps.at(-1).action === "left_click" && w.local.data.profiles.length === 3, show(r));
+
+  // Another add-on reopens the tab's page in a new one (a container add-on).
+  const reopen = (from, to, url, groupId = w.tabs.get(from).groupId) => {
+    const old = w.tabs.get(from);
+    w.ctx.chrome.webRequest.onBeforeRequest.emit({ tabId: from, url, type: "main_frame", requestId: `r${from}`, cookieStoreId: "firefox-default" });
+    w.tabs.delete(from);
+    w.ctx.chrome.tabs.onRemoved.emit(from, { windowId: old.windowId, isWindowClosing: false });
+    const tab = { ...old, id: to, url, groupId, cookieStoreId: "firefox-container-1", openerTabId: from };
+    w.tabs.set(to, tab);
+    w.ctx.chrome.tabs.onCreated.emit({ ...tab });
+  };
+  clicks.length = 0;
+  let moved = false;
+  w.local.data.profiles = [profile("p2", "Moves", [fill("a", "1"), { ...fill("b", "2"), wait: "page" }])];
+  const { form_input: real } = w.bg.toolHandlers;
+  w.bg.toolHandlers.form_input = async (args, ...rest) => {
+    const result = await real(args, ...rest);
+    if (!moved) {
+      moved = true;
+      reopen(1, 31, "https://www.facebook.com/");
+    }
+    return result;
+  };
+  m = await w.ask("record_profile", { action: "play", tabId: 1, name: "Moves" }, 20000);
+  check("a page reopened in another tab: the profile goes on there", !isErr(m) && /^Played "Moves": all 2 steps\./.test(answerText(m)) && /Tab 1 is now tab 31/.test(answerText(m)) && same(clicks, [[1, "1"], [31, "2"]]), `${answerText(m)} ${show(clicks)}`);
+  w.bg.toolHandlers.form_input = real;
+
+  // Reopened between finding a field and typing in it; an alert there.
+  const typed = [];
+  const looked = [];
+  const hooks = [];
+  const { computer } = w.bg.toolHandlers;
+  w.bg.toolHandlers.computer = async (args) => {
+    typed.push([args.tabId, args.text]);
+    return { content: [{ type: "text", text: "Typed" }] };
+  };
+  let focus = (tabId) => {
+    if (tabId !== 31) return { focused: true };
+    reopen(31, 41, "https://www.facebook.com/typing");
+    throw new Error("no receiver");
+  };
+  w.page((tabId, msg) => {
+    if (msg.type === "findAnchor") return looked.push(tabId), { ref: `ref_ab_${looked.length}` };
+    if (msg.type === "focusRef") return focus(tabId, msg);
+  });
+  w.handlers.pageHooks = (settings, { tabId }) => {
+    hooks.push([tabId, settings]);
+    const alert = tabId === 41 && typed.length && !hooks.told;
+    if (alert) hooks.told = true;
+    return { dialogs: alert ? [{ type: "alert", message: "Payment declined", answer: "OK" }] : [], dropped: 0 };
+  };
+  w.local.data.profiles = [profile("p4", "Types", [{ action: "type", target: target("a"), text: "my address", answers: ["ok"], questions: ["Sure?"] }])];
+  m = await w.ask("record_profile", { action: "play", tabId: 31, name: "Types" }, 30000);
+  check("reopened before typing: the field is looked up again there", !isErr(m) && same(typed, [[41, "my address"]]) && same(looked, [31, 41]), `${answerText(m)} ${show(typed)} ${show(looked)}`);
+  check("... the page there is given the step's answers", hooks.some(([tabId, s]) => tabId === 41 && s.nextAnswer?.[0]?.question === "Sure?"), show(hooks));
+  check("... and Claude is told what it opened", /Payment declined/.test(answerText(m)) && /Tab 31 is now tab 41/.test(answerText(m)), answerText(m));
+  focus = () => ({ focused: false });
+  typed.length = 0;
+  m = await w.ask("record_profile", { action: "play", tabId: 41, name: "Types" }, 30000);
+  check("a field that's gone again each time: nothing is typed", isErr(m) && /the page kept changing/.test(answerText(m)) && !typed.length, answerText(m));
+  w.bg.toolHandlers.computer = computer;
+
+  // What's under way moves with the tab, before its new page asks anything.
+  const nextAnswers = vm.runInContext("nextPageAnswers", w.ctx);
+  const working = vm.runInContext("workingTabs", w.ctx);
+  const request = { deadline: w.clock.now() + 200000 };
+  const given = { answers: [{ accept: true, promptText: null, question: "Go on?" }], until: w.clock.now() + 20000 };
+  nextAnswers.set(41, given);
+  working.set(41, new Set([request]));
+  hooks.length = 0;
+  reopen(41, 51, "https://www.facebook.com/asks");
+  await w.settle(50);
+  const first = hooks.find(([tabId, s]) => tabId === 51 && s.nextAnswer);
+  check("a page's recorded answers go with it to the new tab", first?.[1].nextAnswer[0].question === "Go on?" && !nextAnswers.has(41) && !nextAnswers.has(51), show(hooks));
+  check("... as does the call working there, so its dialogs are answered until that's over", working.get(51)?.has(request) && !working.has(41) && w.ctx.dialogDeadline(51, "shared") > w.clock.now() + 190000);
+  working.delete(51);
+
+  // The new page starts while the tab is being taken over: the answers wait.
+  nextAnswers.set(51, { ...given, until: w.clock.now() + 20000 });
+  hooks.length = 0;
+  w.p.stoppedTabs.add(51);
+  w.ctx.chrome.tabs.group = async ({ groupId, tabIds }) => {
+    await new Promise((resolve) => w.ctx.setTimeout(resolve, 20));
+    for (const id of tabIds) w.tabs.get(id).groupId = groupId ?? 7;
+    return groupId ?? 7;
+  };
+  reopen(51, 52, "https://www.facebook.com/early", -1);
+  w.message({ type: "pageStarted" }, { ...w.fromPage(52), url: "https://www.facebook.com/early" });
+  await w.settle(50);
+  check("... and isn't hooked a second time, without them", hooks.filter(([tabId, s]) => tabId === 52 && !s.subframes).length === 1, show(hooks));
+  check("a page that starts before its tab is Claude's again still gets the answers", hooks.some(([tabId, s]) => tabId === 52 && s.nextAnswer?.[0].question === "Go on?"), show(hooks));
+  hooks.length = 0;
+  vm.runInContext("takingOver", w.ctx).set(52, Promise.resolve("https://www.facebook.com/early"));
+  w.message({ type: "pageStarted" }, { ...w.fromPage(52), url: "https://www.facebook.com/hop" });
+  await w.settle(50);
+  vm.runInContext("takingOver", w.ctx).delete(52);
+  check("... but one it went on to at once is hooked too", hooks.some(([tabId]) => tabId === 52), show(hooks));
+  check("a Stop waiting for the next call goes with the tab", w.p.stoppedTabs.has(52) && !w.p.stoppedTabs.has(51));
+  m = await w.ask("get_page_text", { tabId: 51 });
+  check("... and stops that call", isErr(m) && /pressed Stop/.test(answerText(m)), answerText(m));
+  nextAnswers.set(52, { ...given, until: w.clock.now() - 1 });
+  hooks.length = 0;
+  w.message({ type: "pageStarted" }, w.fromPage(52));
+  await w.settle(50);
+  check("answers whose time is over aren't given to a later page", hooks.length && !hooks.some(([, s]) => s.nextAnswer) && !nextAnswers.size, show(hooks));
+
+  // Stop pressed while a call that did its work is finishing.
+  w.tool("computer", async () => ({ content: [{ type: "text", text: "Clicked" }] }));
+  w.handlers.pageHooks = async () => {
+    await new Promise((resolve) => w.ctx.setTimeout(resolve, 1000));
+    return { dialogs: [], dropped: 0 };
+  };
+  const late = w.call("computer", { tabId: 52, action: "left_click", ref: "ref_ab_1" });
+  await w.settle(1500);
+  w.ctx.stopTab(52);
+  await w.settle(3000);
+  check("Stop as a call ends: that call's answer stands", /Clicked/.test(answerText(late.answer())) && !isErr(late.answer()), answerText(late.answer()));
+  w.handlers.pageHooks = () => ({ dialogs: [], dropped: 0 });
+  m = await w.ask("computer", { tabId: 52, action: "left_click", ref: "ref_ab_1" });
+  check("... and the next one is stopped", isErr(m) && /pressed Stop/.test(answerText(m)), answerText(m));
+  m = await w.ask("computer", { tabId: 52, action: "left_click", ref: "ref_ab_1" });
+  check("... only that one", !isErr(m), answerText(m));
+
+  // One press that stops two calls is told once.
+  w.tool("computer", async (args, control, request) => {
+    if (args.slow) await w.ctx.waitFor(request, 20000);
+    return { content: [{ type: "text", text: "Clicked" }] };
+  });
+  w.handlers.pageHooks = async (settings) => {
+    await new Promise((resolve) => w.ctx.setTimeout(resolve, 1000));
+    return { dialogs: [], dropped: 0 };
+  };
+  const ending = w.call("computer", { tabId: 52, action: "left_click" });
+  const going = w.call("computer", { tabId: 52, action: "left_click", slow: true });
+  await w.settle(1500);
+  w.ctx.stopTab(52);
+  await w.settle(4000);
+  w.handlers.pageHooks = () => ({ dialogs: [], dropped: 0 });
+  m = await w.ask("computer", { tabId: 52, action: "left_click" });
+  check("a Stop that one of two calls told of isn't told again", /pressed Stop/.test(answerText(going.answer())) && /Clicked/.test(answerText(ending.answer())) && !isErr(m), `${answerText(going.answer())} | ${answerText(ending.answer())} | ${answerText(m)}`);
+  w.bg.toolHandlers.computer = computer;
+
+  // The user's turn goes on in the new tab.
+  w.page((tabId, msg) => (msg.type === "askUser" ? {} : undefined));
+  const ask = w.call("request_user_action", { tabId: 52, message: "Sign in" }, { timeLeft: 315000 });
+  await w.settle(500);
+  reopen(52, 53, "https://www.facebook.com/login");
+  await w.settle(3000);
+  hooks.length = 0;
+  w.handlers.pageHooks = (settings, { tabId }) => {
+    hooks.push([tabId, settings]);
+    return { dialogs: [], dropped: 0 };
+  };
+  check("request_user_action: a page reopened meanwhile isn't a closed tab", !isErr(ask.answer()) && /Tab 52 is now tab 53/.test(answerText(ask.answer())), answerText(ask.answer()));
+  check("... and what that page asks is the user's to answer", w.ctx.dialogDeadline(53, "own") === 0);
+  // The same after the call: a sign-in that goes on to another page yet.
+  reopen(53, 54, "https://www.facebook.com/next");
+  await w.settle(20000);
+  check("... until their time is over", hooks.some(([tabId, s]) => tabId === 54 && s.answerUntil > w.clock.now()), show(hooks));
+  reopen(54, 53, "https://www.facebook.com/home");
+  await w.settle(3000);
+  vm.runInContext("reopenedTabs", w.ctx).clear(); // (53 and 54 stood for each other)
+
+  // Steps from before the tab closed, and one noted before it was matched.
+  vm.runInContext('closedSteps.set(70, [{ step: "a" }, { step: "b" }]); claudeSteps.set(70, [{ step: "c" }])', w.ctx);
+  await w.ctx.pageMoved(70, 71);
+  check("what Claude did before and after the tab closed is known in the new one", w.p.claudeSteps.get(71).map((e) => e.step).join("") === "abc" && !w.p.claudeSteps.has(70), show(w.p.claudeSteps.get(71)));
+  w.p.claudeSteps.delete(71);
+
+  // An address too long to keep.
+  const long = `https://long.example/x?state=${"a".repeat(4000)}`;
+  const step = w.ctx.cleanStep({ action: "navigate", url: long });
+  check("an address too long to keep isn't cut: the step says so", step.tooLong === true && step.url === "https://long.example/" && same(w.ctx.cleanStep(step), step), show(step));
+  w.local.data.profiles = [profile("p5", "Long", [{ action: "navigate", url: long }, fill("a", "1")])];
+  m = await w.ask("record_profile", { action: "play", tabId: 53, name: "Long" }, 2000);
+  check("... and playing stops there", isErr(m) && /step 1 of 2: this step's address is too long/.test(answerText(m)) && w.tabs.get(53).url !== "https://long.example/", answerText(m));
+  const { url: was } = w.tabs.get(53);
+  w.tabs.get(53).url = long;
+  r = await w.message({ type: "profiles:record", tabId: 53 }, w.fromPopup);
+  check("... nor can a recording start there", /address is too long/.test(r?.error), show(r));
+  w.tabs.get(53).url = was;
+
+  // A playback of the user's whose tab is reopened during a step.
+  w.page(() => undefined);
+  let arrive;
+  const { navigate } = w.bg.toolHandlers;
+  w.bg.toolHandlers.navigate = () => new Promise((resolve) => (arrive = () => resolve({ content: [{ type: "text", text: "ok" }] })));
+  w.local.data.profiles = [profile("p6", "Goes", [{ action: "navigate", url: "https://www.facebook.com/goes" }])];
+  await w.message({ type: "profiles:play", id: "p6", tabId: 53 }, w.fromPopup);
+  await w.settle(100);
+  reopen(53, 61, "https://www.facebook.com/goes");
+  await w.settle(100);
+  r = await w.message({ type: "profiles:play", id: "p6", tabId: 61 }, w.fromPopup);
+  check("a playback is known in the new tab at once", w.p.userPlaybacks.has(61) && !w.p.userPlaybacks.has(53) && /already playing/.test(r?.error), show(r));
+  arrive();
+  await w.settle(1000);
+  check("... and gone once it's over", !w.p.userPlaybacks.size);
+  w.bg.toolHandlers.navigate = navigate;
+  reopen(61, 62, "https://www.facebook.com/back");
+  await w.settle(3000);
+
+  // A page that makes something else of a value.
+  w.p.claudeSteps.clear();
+  w.page((tabId, msg) => (msg.type === "setFormValue" ? { result: { success: true, value: "", adjusted: true, anchor: target("to") } } : undefined));
+  await w.ask("form_input", { tabId: 62, ref: "ref_ab_1", value: "Alice" }, 500);
+  m = await w.ask("record_profile", { action: "save", tabId: 62, name: "Chips" }, 500);
+  check("a value the page cleared: the one asked for is kept, and the save says so", w.local.data.profiles.find((p) => p.name === "Chips")?.steps.at(-1).value === "Alice" && /The page made something else of a value/.test(answerText(m)), answerText(m));
+  w.p.claudeSteps.clear();
+  w.page((tabId, msg) => (msg.type === "setFormValue" ? { result: { success: true, value: "0", adjusted: true, anchor: target("amount") } } : undefined));
+  await w.ask("form_input", { tabId: 62, ref: "ref_ab_1", value: "250" }, 500);
+  check("... nor another number taken for the one meant", w.p.claudeSteps.get(62)?.at(-1)?.step.value === "250" && w.p.claudeSteps.get(62).at(-1).changed === true, show(w.p.claudeSteps.get(62)));
+  // Playing leaves nothing among Claude's own steps.
+  w.p.claudeSteps.clear();
+  w.local.data.profiles = [profile("p8", "Plain", [fill("a", "1")])];
+  w.page((tabId, msg) => (msg.type === "findAnchor" ? { ref: "ref_ab_1" } : msg.type === "setFormValue" ? { result: { success: true, value: msg.value } } : undefined));
+  m = await w.ask("record_profile", { action: "play", tabId: 62, name: "Plain" }, 3000);
+  check("playing: a step without an anchor isn't one Claude lost", !isErr(m) && !w.p.claudeSteps.get(62)?.length, show(w.p.claudeSteps.get(62)));
+  // All the choices of a list that takes several.
+  w.local.data.profiles = [profile("p7", "List", [{ action: "fill", target: target("cities"), value: "Paris", values: ["Paris"] }])];
+  w.page((tabId, msg) => (msg.type === "findAnchor" ? { ref: "ref_ab_1" } : msg.type === "setFormValue" ? { result: { success: true, value: msg.value } } : undefined));
+  m = await w.ask("record_profile", { action: "play", tabId: 62, name: "List", values: { Paris: "Tokyo, Oslo" } }, 3000);
+  const sentList = w.sentToPage("setFormValue").at(-1)[2];
+  check("another value for a list that takes several is all its choices", sentList.value === "Tokyo, Oslo" && sentList.choices === true, show(sentList));
+  w.handlers.pageHooks = () => ({ dialogs: [], dropped: 0 });
+
+  // A value the field changed.
+  w.page((tabId, msg) => (msg.type === "setFormValue" ? { result: { success: true, value: "100", adjusted: true, clamped: true, anchor: target("size") } } : undefined));
+  await w.ask("form_input", { tabId: 62, ref: "ref_ab_1", value: 150 }, 500);
+  check("a value the field changed: the step has what it holds", w.p.claudeSteps.get(62)?.at(-1)?.step?.value === "100", show(w.p.claudeSteps.get(62)?.at(-1)));
+
+  const { runJavascript } = w.ctx;
+  const asked = [];
+  w.ctx.runJavascript = async (tabId) => {
+    asked.push(tabId);
+    if (!w.tabs.has(tabId)) throw new Error("no tab");
+    return { ok: { value: tabId === 54 ? "there" : null } };
+  };
+  const waiting = w.call("wait_for", { tabId: 62, text: "x", timeout: 30 });
+  await w.settle(1500);
+  reopen(62, 54, "https://www.facebook.com/two");
+  await w.settle(8000);
+  check("... wait_for too", /there/.test(answerText(waiting.answer())), `${answerText(waiting.answer())} ${show(asked)}`);
+  w.ctx.runJavascript = runJavascript;
+
+  await w.message({ type: "profiles:record", tabId: 54 }, w.fromPopup);
+  await w.message({ type: "recordStep", step: { action: "left_click", target: target("one") } }, w.fromPage(54));
+  w.handlers.pageHooks = (settings, { tabId }) => {
+    if (tabId === 55) hooks.push([tabId, settings]);
+    return { dialogs: [], dropped: 0 };
+  };
+  hooks.length = 0;
+  reopen(54, 55, "https://www.facebook.com/three", -1);
+  await w.settle(1); // (matched, but not in Claude's group yet)
+  check("... a recorded tab's questions stay the user's from the start", w.tabs.get(55).groupId === -1 && w.ctx.dialogDeadline(55, "own") === 0);
+  await w.settle(3000);
+  await w.message({ type: "recordStep", step: { action: "left_click", target: target("two") } }, w.fromPage(55));
+  const rec = w.local.data.profileRecording;
+  check("... and its hooks never answer for the user", hooks.length && hooks.every(([, s]) => s.answerUntil === 0 && s.tellAnswers), show(hooks));
+  check("... and a recording", rec?.tabId === 55 && rec.steps.at(-1).target?.name === "two" && !rec.newTab, show(rec));
+  await w.message({ type: "profiles:stopRecording", save: false }, w.fromPopup);
+
+  // Stopped while the tab is being taken over.
+  await w.message({ type: "profiles:record", tabId: 55 }, w.fromPopup);
+  const { get: getTab } = w.ctx.chrome.tabs;
+  reopen(55, 56, "https://www.facebook.com/four");
+  vm.runInContext('opening = "https://www.facebook.com/four"', w.ctx);
+  w.ctx.chrome.tabs.get = async (id) => {
+    if (id === 56) vm.runInContext("if (recording?.tabId === 56) recording = null", w.ctx);
+    return getTab(id);
+  };
+  await w.settle(3000);
+  w.ctx.chrome.tabs.get = getTab;
+  check("a recording stopped while its tab is reopened: the old id still leads to the new one", (await w.ctx.currentTabId(55).catch(() => null)) === 56);
+  reopen(56, 57, "https://www.facebook.com/five");
+  await w.settle(3000);
+
+  // What Claude did that no step can be made of.
+  w.page((tabId, msg) => {
+    if (msg.type === "typeChar") return { handled: true, editable: false };
+    if (msg.type === "anchorOfFocus") return {};
+    if (msg.type === "setFormValue") return { result: { success: true, value: msg.value, anchor: target("x") } };
+  });
+  w.p.claudeSteps.clear();
+  await w.ask("form_input", { tabId: 57, ref: "ref_ab_1", value: "1" }, 500);
+  await w.ask("computer", { tabId: 57, action: "type", text: "4" }, 2000);
+  m = await w.ask("record_profile", { action: "save", tabId: 57, name: "Sheet" }, 500);
+  check("save: typing that the page's own key handlers took is said to be missing", /1 of your actions .*couldn't be kept/.test(answerText(m)), answerText(m));
 }
 
 // ================================================================ humanized typing (the background's loop)

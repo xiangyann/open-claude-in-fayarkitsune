@@ -113,7 +113,9 @@ seen = await log();
 check("... where it can't be dropped: says so", /didn't accept the drop/.test(r.text) && !seen.some((e) => e.startsWith("drop")) && seen.at(-1) === "dragend", `${r.text} ${show(seen)}`);
 const knob = await at("knob");
 await act("left_click_drag", { start_coordinate: knob, coordinate: [knob[0] + 120, knob[1]] });
-eq("dragging a slider's knob: it follows the mouse", await page(`document.getElementById("knob").style.left`), "120px");
+const knobAt = await page(`document.getElementById("knob").style.left`);
+// (In a large window, a pixel of the screenshot is more than one of the page.)
+check("dragging a slider's knob: it follows the mouse", Math.abs(parseFloat(knobAt) - 120) <= (live.mine ? 2 : 0), knobAt);
 
 // ================================================================ scrolling
 t = await live.tab("/scroll");

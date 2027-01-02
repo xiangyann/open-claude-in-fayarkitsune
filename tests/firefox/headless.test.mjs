@@ -133,6 +133,18 @@ const opens = (at, origin) => new Promise((resolve) => {
 });
 check("another add-on can't connect as its extension without the secret address", !(await opens(url.replace(/[^/]+$/, ""), "moz-extension://x")) && !(await opens(`${url}x`, "moz-extension://x")));
 check("nor a web page with it", !(await opens(url, "http://127.0.0.1")));
+// (A connection that takes the extension's place for a moment: what it hears.)
+await L.browser.eval(options, `(document.querySelector("textarea").value = "localhost\\nlater.example", 1)`);
+await L.browser.clickOn(options, "#save");
+await sleep(500);
+const heard = await new Promise((resolve) => {
+  const ws = new WebSocket(url, { origin: "moz-extension://x" });
+  const lines = [];
+  ws.on("message", (d) => lines.push(JSON.parse(d))).once("error", () => resolve(lines));
+  setTimeout(() => { ws.terminate(); resolve(lines); }, 500);
+});
+check("connecting again, it's told the sites blocked since its start", heard.some((m) => m.type === "headless_settings" && m.blockedSites.domains.includes("later.example")), JSON.stringify(heard));
+await sleep(3000); // the extension is back by then
 const { ws_host: host, ws_port: port } = JSON.parse(fs.readFileSync(path.join(dir, "profile", "WebDriverBiDiServer.json"), "utf8"));
 const remote = new WebSocket(`ws://${host}:${port}/session`);
 const second = await new Promise((resolve) => remote.once("open", () => remote.send(JSON.stringify({ id: 1, method: "session.new", params: { capabilities: {} } }))).once("message", (d) => resolve(JSON.parse(d))).once("error", (err) => resolve({ type: "error", error: err.message })));

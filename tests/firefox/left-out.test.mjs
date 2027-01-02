@@ -71,6 +71,8 @@ r = await record("Several", "/several", async () => {
 });
 p = await play("Several");
 check("a list with several options chosen: all of them", !p.error && await title() === "Red+Blue", said() + await title());
+p = await play("Several", { "Red, Blue": "Green" });
+check("... and another value for it replaces them", !p.error && await title() === "Green", p.text + await title());
 r = await record("Signin", "/signin", async () => {
   await on("#u");
   await page(`(u.value = "alice", p.value = "pw-fake", 1)`); // (as a password manager does)

@@ -607,7 +607,9 @@
   };
 
   // Sets a form field and checks it took the value; anything else is an error.
-  function setFormValue(refId, value, playing = false) {
+  // choices: a value for a list that takes several is all its choices, with
+  // commas between them (as a profile shows them), not one more.
+  function setFormValue(refId, value, playing = false, choices = false) {
     const el = resolveRef(refId);
     if (!el || !el.isConnected) return { error: `Element ${refId} is no longer on the page. Use read_page or find again.` };
 
@@ -622,6 +624,11 @@
 
     if (field && target.matches(":disabled")) return { error: `This <${tag}> is disabled.` };
 
+    if (choices && tag === "select" && target.multiple && !Array.isArray(value)) {
+      const named = (name) => Array.from(target.options).find((o) => o.value === name) || Array.from(target.options).find((o) => o.textContent.trim() === name);
+      const names = named(wanted) ? [wanted] : wanted.split(",").map((name) => name.trim()).filter(Boolean);
+      value = names.map((name) => named(name)?.value ?? name);
+    }
     if (tag === "select" && Array.isArray(value)) {
       // (A profile's: all the choices of a list that takes several.)
       const options = Array.from(target.options);
@@ -676,7 +683,10 @@
       // The field (a range's max, an email's spaces) or the page may have
       // made it something else: said, not passed off as what was asked.
       const asked = tag === "textarea" ? wanted.replace(/\r\n?/g, "\n") : wanted;
-      return { success: true, value: target.value, ...(target.value !== asked ? { adjusted: true } : {}) };
+      // (clamped: only brought into the field's own range.)
+      const [low, high, got] = [target.min, target.max, target.value].map((v) => (v ? Number(v) : NaN));
+      const clamped = type === "range" || (type === "number" && ((Number(wanted) > high && got === high) || (Number(wanted) < low && got === low)));
+      return { success: true, value: target.value, ...(target.value !== asked ? { adjusted: true, ...(clamped ? { clamped: true } : {}) } : {}) };
     }
     return { success: true, value: target.textContent };
   }
@@ -2764,7 +2774,7 @@
       // than leaving the answer empty.
       let result;
       try {
-        result = setFormValue(msg.ref, msg.value, msg.playing);
+        result = setFormValue(msg.ref, msg.value, msg.playing, msg.choices);
       } catch (e) {
         result = { error: `${e?.name || "Error"}: ${e?.message || e}` };
       }
@@ -2790,7 +2800,7 @@
     if (msg.type === "anchorOfFocus") {
       const el = focusedElement();
       const none = !el || el === document.body || el === document.documentElement;
-      sendResponse({ wait: waitedFor(), ...(none ? {} : { anchor: anchorOf(el), empty: typesAfresh(el), ...(isSensitiveField(el) ? { sensitive: true } : {}) }) });
+      sendResponse({ wait: waitedFor(), ...(none ? {} : { anchor: anchorOf(el), empty: typesAfresh(el), ...(isTextField(el) || el.isContentEditable || el.localName === "select" ? {} : { field: false }), ...(isSensitiveField(el) ? { sensitive: true } : {}) }) });
       return true;
     }
     if (msg.type === "findAnchor") {
