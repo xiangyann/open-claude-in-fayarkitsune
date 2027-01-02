@@ -571,6 +571,7 @@ function noteLinkTab(tabId, kind) {
   setTimeout(() => linkTabs.delete(tabId), LINK_TAB_KEPT_MS);
 }
 const reopenedTabs = new Map(); // old tabId -> { tabId, at, ready }
+const takingOver = new Map(); // new tabId -> the address of its page if that was hooked, once it has taken over
 const reopenWaiters = new Set(); // (oldId, newId or null) => void
 
 function recentLoads(tabId) {
@@ -645,7 +646,10 @@ function matchReopened() {
       for (const [id, entry] of reopenedTabs) {
         if (Date.now() - entry.at > REOPENED_KEPT_MS) reopenedTabs.delete(id);
       }
-      const ready = takeOver(oldId, newId, closed);
+      workMoved(oldId, newId); // (at once: the new page may ask something as it loads)
+      const ready = takeOver(oldId, newId, closed).then(() => hookReopened(newId)).catch(() => null);
+      takingOver.set(newId, ready);
+      ready.then(() => takingOver.delete(newId));
       // Ids the old tab had before lead straight to the new one (with its
       // takeover to wait for too), however often it's reopened.
       for (const entry of reopenedTabs.values()) {
@@ -703,6 +707,8 @@ async function takeOver(oldId, newId, closed) {
     // Closed already, or it can't join the group: it stays as it is.
   } finally {
     await tabControl(newId).catch(() => {}); // ownTabs, up to date
+    // (A recording first: what the page asks is the user's to answer then.)
+    await pageMoved(oldId, newId).catch(() => {});
   }
 }
 
@@ -758,6 +764,20 @@ async function reopenedAs(tabId, deadline = Infinity) {
   if (!entry) return null;
   await entry.ready;
   return entry.tabId;
+}
+
+// For a call that goes on for long (a profile, wait_for): the tab to go on in,
+// which is another one once its page was reopened.
+async function tabNow(tabId, request) {
+  const reopened = await reopenedAs(tabId, request.deadline);
+  if (reopened === null) return tabId;
+  const now = await currentTabId(reopened);
+  if (now === tabId || !isControlledNow(now)) return tabId;
+  request.tabId = now; // (for the Stop button: see stopTab)
+  if (request.playbackTab) request.playbackTab = now;
+  workMoved(tabId, now);
+  request.onMoved?.(now);
+  return now;
 }
 
 function reopenedNote(oldId, newId) {
@@ -1058,7 +1078,7 @@ function dialogDeadline(tabId, kind) {
   const working = workingTabs.get(tabId);
   if (usersTurn.get(tabId) > Date.now()) return 0;
   // (And while they record a profile there, in any tab.)
-  if (!working?.size && recording?.tabId === tabId) return 0;
+  if (!working?.size && isRecordedTab(tabId)) return 0;
   if (kind === "own") return ALWAYS;
   if (working?.size) return Math.max(...[...working].map((request) => request.deadline)) + SHARED_DIALOG_WINDOW_MS;
   return (lastWorkAt.get(tabId) || 0) + SHARED_DIALOG_WINDOW_MS;
@@ -1104,7 +1124,7 @@ async function callPageHooks(tabId, settings, frameId) {
   const starting = !releasing && !startedTabs.has(tabId);
   if (starting) startedTabs.add(tabId);
   if (starting || (releasing && startedTabs.delete(tabId))) saveStartedTabs();
-  const sent = { recording: true, tellAnswers: !releasing && recording?.tabId === tabId, ...settings, ...(starting ? { forget: true } : {}) };
+  const sent = { recording: true, tellAnswers: !releasing && isRecordedTab(tabId), ...settings, ...(starting ? { forget: true } : {}) };
   const run = (target, args, timeoutMs) => {
     const call = chrome.scripting
       .executeScript({
@@ -1222,6 +1242,54 @@ async function showInClaudesWindow(tab) {
   }
 }
 
+// Another add-on reopened a tab (see matchReopened): the calls working in it
+// work in the new one, and its next page is the one a profile has answers for.
+// (Not while it's the user's turn: its dialogs are theirs.) So does a Stop
+// the next call is to hear of.
+function workMoved(oldId, newId) {
+  const given = nextPageAnswers.get(oldId);
+  nextPageAnswers.delete(oldId);
+  if (given) nextPageAnswers.set(newId, given);
+  if (takeStop(oldId)) stoppedTabs.add(newId);
+  for (const request of [...runningRequests.values(), ...userPlaybacks.values()]) {
+    if (request.tabId === oldId) request.tabId = newId; // (for the Stop button: see stopTab)
+    if (request.playbackTab === oldId) {
+      request.playbackTab = newId;
+      request.onMoved?.(newId);
+    }
+  }
+  if (usersTurn.get(oldId) > Date.now()) {
+    usersTurn.set(newId, Date.now() + SHARED_DIALOG_WINDOW_MS); // (as on any page they go on to)
+    setTimeout(() => reconsiderTab(newId), SHARED_DIALOG_WINDOW_MS + 100);
+    return;
+  }
+  const working = workingTabs.get(oldId);
+  if (!working) return;
+  workingTabs.delete(oldId);
+  workingTabs.set(newId, new Set([...(workingTabs.get(newId) || []), ...working]));
+  lastWorkAt.set(newId, Date.now());
+}
+
+// Its page may have started before the tab was Claude's, so unhooked.
+// Resolves to its address, or null without one.
+async function hookReopened(tabId) {
+  const url = (await chrome.tabs.get(tabId)).url;
+  if (!url || url === "about:blank") return null;
+  await hookNewPage(tabId, 0);
+  return url;
+}
+
+// (report: false: this can come during a tool, whose report they're for.)
+// (A profile's answers to what this page asks: see profiles.js.)
+async function hookNewPage(tabId, frameId) {
+  const { kind } = await tabControl(tabId);
+  if (nextPageAnswers.get(tabId)?.until < Date.now()) nextPageAnswers.delete(tabId);
+  const given = kind && frameId === 0 ? nextPageAnswers.get(tabId) : null;
+  const answerUntil = Math.max(given?.until || 0, dialogDeadline(tabId, kind));
+  if (kind) await callPageHooks(tabId, { answerUntil, report: false, ...(given ? { nextAnswer: given.answers } : {}) }, frameId);
+  if (given && nextPageAnswers.get(tabId) === given) nextPageAnswers.delete(tabId);
+}
+
 // Tools that work inside a tab's page get the glow, page hooks, and a report
 // of any dialogs the page opened. onlyWaits: the tool does nothing in the page
 // (wait_for), so in a shared tab its dialogs stay the user's meanwhile.
@@ -1236,17 +1304,24 @@ async function startPageWork(tabId, kind, request, onlyWaits = false) {
   if (isControlledNow(tabId)) setGlow(tabId, "show");
   // (Stopped by the user, the glow stays away, with its Stop button.)
   const keepGlowing = setInterval(() => {
-    if (isControlledNow(tabId) && !request.stoppedByUser) setGlow(tabId, "show");
+    const now = request.tabId ?? tabId; // (see tabNow)
+    if (!isControlledNow(now) || request.stoppedByUser) return;
+    setGlow(now, "show");
+    if (now !== tabId && !onlyWaits) lastWorkAt.set(now, Date.now());
   }, 2000);
   return async function finish(result) {
     clearInterval(keepGlowing);
-    workingTabs.get(tabId)?.delete(request);
-    if (!workingTabs.get(tabId)?.size) workingTabs.delete(tabId);
-    if (!onlyWaits) lastWorkAt.set(tabId, Date.now());
+    // (In another tab by now, if this one was reopened: see workMoved.)
+    for (const [id, working] of workingTabs) {
+      if (!working.delete(request)) continue;
+      if (!working.size) workingTabs.delete(id);
+      lastWorkAt.set(id, Date.now());
+    }
     // The user may have taken the tab back while the tool ran: then it stays
     // released, and neither its dialogs nor what the tool found there are
     // Claude's to see anymore.
-    const now = await tabControl(tabId);
+    let now = await tabControl(tabId);
+    let shownIn = tabId;
     // Closed meanwhile, maybe by what the tool did (a click on a popup's
     // close button): the result stands, with a word about it.
     // Or reopened by another add-on: then the new tab is the one to ask
@@ -1257,21 +1332,22 @@ async function startPageWork(tabId, kind, request, onlyWaits = false) {
         if (result?.content) addNote(result, `Tab ${tabId} has closed.`);
         return result;
       }
-      if (!(await tabControl(reopened)).kind) {
+      now = await tabControl(reopened);
+      if (!now.kind) {
         return result && errorResult(
           `Tab ${tabId} was reopened as tab ${reopened} by another add-on, and the user took that tab back while this was running. It may have been done, but what it found there isn't shown. Use tabs_context_mcp to see the tabs you can use.`
         );
       }
       if (result?.content) addNote(result, reopenedNote(tabId, reopened));
-      return result;
+      shownIn = reopened;
     }
     if (!now.kind) {
       return result && errorResult(
         `The user took tab ${tabId} back while this was running. It may have been done, but what it found there isn't shown. Use tabs_context_mcp to see the tabs you can use.`
       );
     }
-    if (!request.stoppedByUser) setGlow(tabId, "show"); // it fades out a few seconds after the last refresh
-    const after = await callPageHooks(tabId, { answerUntil: dialogDeadline(tabId, now.kind) });
+    if (!request.stoppedByUser) setGlow(shownIn, "show"); // it fades out a few seconds after the last refresh
+    const after = await callPageHooks(shownIn, { answerUntil: dialogDeadline(shownIn, now.kind) });
     // What the page was told, for a profile Claude saves (see profiles.js).
     request.dialogAnswers = (after?.dialogs || []).filter((d) => d.type !== "alert").map((d) => ({
       answer: { OK: "ok", "OK with its default text": "ok", "OK with your text": "text", Cancel: "cancel" }[d.answer], question: String(d.message ?? ""), url: String(d.url ?? ""),
@@ -1292,13 +1368,12 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   (async () => {
     await stateReady;
     if (sender.frameId === 0) keyFrames.delete(sender.tab.id); // its frames are gone
-    const { kind } = await tabControl(sender.tab.id);
-    // (report: false: this can come during a tool, whose report they're for.)
-    // (A profile's answers to what this page asks: see profiles.js.)
-    const given = sender.frameId === 0 ? nextPageAnswers.get(sender.tab.id) : null;
-    const answerUntil = Math.max(given?.until || 0, dialogDeadline(sender.tab.id, kind));
-    if (kind) await callPageHooks(sender.tab.id, { answerUntil, report: false, ...(given ? { nextAnswer: given.answers } : {}) }, sender.frameId);
-    if (given && nextPageAnswers.get(sender.tab.id) === given) nextPageAnswers.delete(sender.tab.id);
+    // (A tab another add-on reopened is Claude's only once it took over, and
+    // this page is hooked then: a second time would take its answers away. One
+    // it went on to at once isn't.)
+    const hooked = await takingOver.get(sender.tab.id);
+    if (hooked && sender.frameId === 0 && (!sender.url || sender.url === hooked)) return;
+    await hookNewPage(sender.tab.id, sender.frameId);
   })();
 });
 
@@ -2163,6 +2238,7 @@ const toolHandlers = {
           request.profileStep = { action, target: resp.anchor, wait: resp.wait, spot: resp.spot, state: resp.state, ...(args.modifiers ? { modifiers: args.modifiers } : {}) };
         }
         request.frameStep = Boolean(resp.frameId);
+        request.lostStep = !resp.anchor && !resp.frameId;
         // Keys go where the click put the focus.
         if (resp.frameId) keyFrames.set(tabId, resp.frameId);
         else keyFrames.delete(tabId);
@@ -2286,6 +2362,7 @@ const toolHandlers = {
           );
         }
         request.frameStep = Boolean(frameId);
+        request.lostStep = !focus?.anchor && !frameId;
         if (focus?.anchor) request.profileStep = { action: "type", target: focus.anchor, wait: focus.wait, ...(secret ? { sensitive: true } : { text: args.text, empty: focus.empty }) };
         return textResult(`Typed ${shown}${submitted ? " (Enter submitted the form)" : ""}${changeNote}`);
       }
@@ -2357,6 +2434,10 @@ const toolHandlers = {
           ...(noDefault.size ? [` (${[...noDefault].join(", ")} only reached the page's own key handlers: synthetic keys don't do what they do in Firefox itself, like copying or browser shortcuts)`] : []),
         ];
         // (A code entered key by key isn't kept, as when it's typed.)
+        // (Nor one for a page that takes the keys itself, a PIN pad say:
+        // digits, or a few characters in a row, as when the user records.)
+        const single = focus?.anchor && focus.field !== false ? [] : keys.map((k) => k.replace(/^shift\+/i, "")).filter((k) => [...k].length === 1);
+        sensitive ||= single.length > 2 || single.some((k) => /\d/.test(k));
         const secret = sensitive && !keys.every((k) => /^(?:shift\+)?(?:enter|return|tab|escape|esc)$/i.test(k));
         request.frameStep = Boolean(frameId);
         if (!frameId) {
@@ -2607,19 +2688,26 @@ const toolHandlers = {
   async form_input(args, control, request) {
     const { ref, value, tabId } = args;
 
-    const resp = await sendContentMessage(tabId, { type: "setFormValue", ref, value, ...(request.playing ? { playing: true } : {}) }, stepTimeout(request), refFrame(ref));
+    const resp = await sendContentMessage(tabId, { type: "setFormValue", ref, value, ...(request.playing ? { playing: true, choices: args.choices === true } : {}) }, stepTimeout(request), refFrame(ref));
     const result = resp?.result;
 
     if (result?.error) return errorResult(`Error: ${result.error}`);
     if (!result) return errorResult("Error: the page gave no answer, so it's not known whether the value was set.");
     request.frameStep = Boolean(refFrame(ref));
+    request.lostStep = !result.anchor && !refFrame(ref);
+    // (Written another way, as with a phone number, it's the same value.)
+    const bare = (v) => String(v).normalize("NFKC").toLowerCase().replace(/[\s()]+|,(?=\d{3}(?!\d))|(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, "");
+    const another = result.adjusted && bare(result.value) !== bare(value);
     if (result.anchor && !refFrame(ref)) {
-      request.profileStep = { action: "fill", target: result.anchor, wait: result.wait, ...(result.sensitive ? { sensitive: true } : { value: String(value) }) };
+      // (A number the field kept in its range: with the one asked for,
+      // playing would stop there each time. It does where the page made it
+      // something else, which may be no value at all: see changedStep.)
+      const inRange = another && result.clamped === true;
+      request.changedStep = Boolean(another) && !inRange && !result.sensitive;
+      request.profileStep = { action: "fill", target: result.anchor, wait: result.wait, ...(result.sensitive ? { sensitive: true } : { value: String(inRange ? result.value : value) }) };
     }
     if (result.adjusted) {
-      // (Written another way, as with a phone number, it's the same value.)
-      const bare = (v) => String(v).normalize("NFKC").toLowerCase().replace(/[\s()]+|,(?=\d{3}(?!\d))|(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, "");
-      if (bare(result.value) !== bare(value)) request.fellShort = `the field holds "${redactString(String(result.value).slice(0, 80))}", not the profile's value`;
+      if (another) request.fellShort = `the field holds "${redactString(String(result.value).slice(0, 80))}", not the profile's value`;
       return textResult(`Set ${ref}, but the field holds "${result.value}", not "${value}" (out of its range, or changed by the field or the page).`);
     }
     const { anchor, sensitive, wait, ...shown } = result; // (for profiles only)
@@ -3207,6 +3295,10 @@ async function handleToolRequest(id, tool, args, serverVersion, resent, timeLeft
       outcome = { error: `${tool} failed: ${await withPermissionHelp(err.message)}` };
     } finally {
       runningRequests.delete(id);
+      // (Stop pressed when the tool was done already: the next call hears it.)
+      // (Once for each press: not if another call it stopped says so.)
+      const { stop } = request;
+      if (stop && !stop.told && ![...runningRequests.values()].some((other) => other.stop === stop) && isControlledNow(request.tabId)) stoppedTabs.add(request.tabId);
     }
     if (journaled) {
       journal.set(id, { tool, state: "done", at: Date.now(), ...keptOutcome(tool, args, outcome) });
@@ -3327,6 +3419,7 @@ async function runInTab(tool, handler, args, request) {
         const noLonger = refused(control);
         if (noLonger) return noLonger;
         const reason = stopReason(args.tabId, request);
+        if (request.stop) request.stop.told = true;
         if (reason) return errorResult(`Error: ${reason}, so this wasn't done.`);
         if (control.kind === "own" && !control.tab.active) await showInClaudesWindow(control.tab);
       }
@@ -3348,7 +3441,10 @@ async function runInTab(tool, handler, args, request) {
       clearTimeout(timer);
     }
     // Whatever it got to: the user wants Claude to stop and listen.
-    if (request.stoppedByUser) result = errorResult(stoppedText(args.tabId, true));
+    if (request.stoppedByUser) {
+      if (request.stop) request.stop.told = true;
+      result = errorResult(stoppedText(args.tabId, true));
+    }
     if (finish) {
       const done = finish;
       finish = null;
@@ -3356,7 +3452,11 @@ async function runInTab(tool, handler, args, request) {
     }
     // (After finish: a result the user took the tab back during is no frame.)
     if (request.gifStep) await addGifFrame(request, result);
-    if ((request.profileStep || request.frameStep || request.dragStep) && !result?.isError) noteClaudeStep(args.tabId, request, control?.tab?.url);
+    // (Typed or clicked, but not so that a step could be made of it.)
+    if (request.fellShort && !request.profileStep) request.lostStep = true;
+    if ((request.profileStep || request.frameStep || request.dragStep || request.lostStep) && !result?.isError) {
+      noteClaudeStep(reopenedTabs.get(args.tabId)?.tabId ?? args.tabId, request, control?.tab?.url);
+    }
     return result;
   } finally {
     // Cut short (an error, or the deadline): clean up without waiting on a
@@ -3392,8 +3492,11 @@ const REPEATABLE_ACTIONS = new Set(["screenshot", "zoom", "wait", "hover", "scro
 // Reading what was recorded repeats fine, unless the first read cleared it.
 const REPEATABLE_UNLESS_CLEARING = new Set(["read_console_messages", "read_network_requests"]);
 const JOURNAL_STORAGE_KEY = "requestJournal";
-// The server resends within a few seconds, and gives up on a call after 60 s.
+// The server resends within a few seconds, and gives up on a call after 60 s;
+// on a long one (see LONG_TOOLS), after 10 minutes: until then, one that
+// started may come again.
 const JOURNAL_KEEP_MS = 2 * 60 * 1000;
+const JOURNAL_KEEP_STARTED_MS = 12 * 60 * 1000;
 const JOURNAL_RESULT_MAX = 50000; // characters; a larger result isn't kept
 const journal = new Map(); // request id -> { tool, state: "started" | "done", at, result?, error? }
 const runningRequests = new Map(); // request id -> its request (see handleToolRequest)
@@ -3436,7 +3539,7 @@ function pruneJournal() {
   const now = Date.now();
   let pruned = false;
   for (const [id, entry] of journal) {
-    if (now - entry.at > JOURNAL_KEEP_MS) pruned = journal.delete(id);
+    if (now - entry.at > (entry.state === "started" ? JOURNAL_KEEP_STARTED_MS : JOURNAL_KEEP_MS)) pruned = journal.delete(id);
   }
   return pruned;
 }

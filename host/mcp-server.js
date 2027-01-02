@@ -26,7 +26,7 @@ import path from "node:path";
 import os from "node:os";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
-import { findFirefox, keptProfileInUse, openToSignIn, startHeadless } from "./headless.js";
+import { findFirefox, headlessClosed, keptProfileInUse, openToSignIn, startHeadless } from "./headless.js";
 
 const DEFAULT_PORT = 18765;
 // One version for the server, from package.json (bundled in the .mcpb). The
@@ -252,9 +252,10 @@ function finishShutdown() {
   }
   pendingRequests.clear();
   if (mode === "primary") tcpServer.close();
-  // (Firefox gets a few seconds to close by itself and save its profile.)
-  if (headless) headless.stop("this Claude session ended").finally(() => process.exit(0));
-  else process.exit(0);
+  // (Firefox gets a few seconds to close by itself and save its profile, also
+  // one that was closing already.)
+  headless?.stop("this Claude session ended");
+  headlessClosed().finally(() => process.exit(0));
 }
 
 process.on("SIGTERM", shutdown);
@@ -308,6 +309,10 @@ function handleResponse(msg) {
   }
 }
 
+// What the extension said last about headless browsing, for clients that
+// connect later: { conn, line }.
+let headlessTold = null;
+
 function processLine(line, conn) {
   if (!line) return;
   try {
@@ -322,8 +327,9 @@ function processLine(line, conn) {
     if (msg.type === "headless_changed") {
       if (conn !== extensionConn) return;
       headlessChanged(msg);
+      headlessTold = { conn, line: JSON.stringify({ type: "headless_changed", on: msg.on, blockedSites: msg.blockedSites }) + "\n" };
       for (const socket of clientSockets.values()) {
-        if (!socket.destroyed) socket.write(JSON.stringify({ type: "headless_changed", on: msg.on, blockedSites: msg.blockedSites }) + "\n");
+        if (!socket.destroyed) socket.write(headlessTold.line);
       }
       return;
     }
@@ -551,6 +557,7 @@ function setupClientConnection(socket, initialBuffer) {
 
   // Send ack
   socket.write(JSON.stringify({ type: "client_ack", clientId }) + "\n");
+  if (headlessTold && headlessTold.conn === extensionConn) socket.write(headlessTold.line);
 
   let buffer = initialBuffer;
 
@@ -697,11 +704,13 @@ function startClientMode() {
         reject(new Error(why));
       }
       pendingRequests.clear();
+      if (shuttingDown) return; // (it only waits for its headless Firefox to close)
       // Nobody else will open the port if the primary is gone for good, so
       // try to take it over; if another session got there first (or the
       // primary is back), connect to that one. The random delay keeps
       // several waiting sessions from all trying at the same moment.
       setTimeout(async () => {
+        if (shuttingDown) return;
         if ((await listenAsPrimary()) === "listening") {
           process.stderr.write("The primary MCP server went away; this session took over.\n");
         } else {
@@ -1484,10 +1493,12 @@ async function runHeadless({ actions }, extra) {
   }
   const browser = headless;
   clearTimeout(headlessIdleTimer);
+  browser.runs = (browser.runs || 0) + 1; // (several can go on at once)
   try {
     return await inHeadless.run(browser, () => runBatch({ actions }, extra, { inHeadlessFirefox: true }));
   } finally {
-    if (headless === browser) headlessUsed();
+    browser.runs--;
+    if (headless === browser && !browser.runs) headlessUsed();
   }
 }
 
@@ -1849,7 +1860,7 @@ server.tool(
     name: z.string().optional().describe("The profile's name (play, save)."),
     tabId: z.number().optional().describe("The tab to play it in, or whose actions to save (play, save)."),
     description: z.string().optional().describe("What the profile does, in a sentence (save)."),
-    values: z.record(z.string(), z.string()).optional().describe("Values to fill in instead of the recorded ones, by the recorded value, or \"Field: recorded value\" (play)."),
+    values: z.record(z.string(), z.string()).optional().describe("Values to fill in instead of the recorded ones, by the recorded value, or \"Field: recorded value\" (play). For a list that takes several choices, the new value is all of them, with commas between."),
   },
   async (args, extra) => callTool("record_profile", args, extra)
 );

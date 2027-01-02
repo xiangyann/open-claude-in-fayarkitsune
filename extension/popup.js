@@ -7,6 +7,7 @@ const ask = (type, extra = {}) => chrome.runtime.sendMessage({ type, ...extra })
 let state = null;
 let pendingDelete = null; // a profile whose Delete was pressed once
 let notice = null; // { text, error }: why a Play didn't start, until the next one
+let replacing = null; // a name the user was told they have a profile of
 let listed = null; // what the list of profiles was last made from
 
 function showMessage(el, text, error = false) {
@@ -86,6 +87,8 @@ function render() {
     play.disabled = !usable || Boolean(playing) || Boolean(recording);
     play.title = notUsable;
     play.addEventListener("click", async () => {
+      play.disabled = true;
+      listed = null; // (made anew, as it can be pressed then)
       const resp = await ask("profiles:play", { id: profile.id, tabId: tab.id });
       notice = resp?.error ? { text: resp.error, error: true } : null;
       refresh();
@@ -148,7 +151,11 @@ $("unshare-tab").addEventListener("click", async () => {
 });
 
 $("save").addEventListener("click", async () => {
-  const resp = await ask("profiles:stopRecording", { save: true, name: $("name").value, description: $("description").value });
+  const name = $("name").value;
+  $("save").disabled = true;
+  const resp = await ask("profiles:stopRecording", { save: true, name, description: $("description").value, replace: replacing === name })
+    .finally(() => ($("save").disabled = false));
+  replacing = resp?.clash ? name : null;
   if (resp?.error) {
     showMessage($("record-message"), resp.error, true);
     return;

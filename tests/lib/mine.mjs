@@ -37,6 +37,19 @@ export async function startMine({ pages, caps }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "fayar-test-home-"));
   const server = await startServer(home, { caps });
   const ours = new Set(); // the tabs the test opened: no other is touched
+  // The tests give points in the page's pixels, as in their own Firefox's small
+  // window. Claude gives them in the screenshot's, which are fewer in a large
+  // one (see viewOf in background.js).
+  const fits = new Map(); // tab id -> the screenshot's pixels for one of the page's
+  const inScreenshot = async (tabId, args) => {
+    const given = ["coordinate", "start_coordinate", "region"].filter((key) => Array.isArray(args[key]));
+    if (!given.length) return args;
+    if (!fits.has(tabId)) {
+      const [width, height] = await live.browser.eval(tabId, "[innerWidth, innerHeight]");
+      fits.set(tabId, Math.min(1, 1568 / Math.max(width, height), Math.sqrt(1150000 / (width * height))));
+    }
+    return { ...args, ...Object.fromEntries(given.map((key) => [key, args[key].map((v) => Math.round(v * fits.get(tabId)))])) };
+  };
 
   const live = {
     mine: true, server, home, pages,
@@ -46,8 +59,9 @@ export async function startMine({ pages, caps }) {
       if (tool !== "tabs_create_mcp" && tool !== "tabs_context_mcp" && !ours.has(args.tabId)) {
         throw new Error(`${tool} for tab ${args.tabId}, which the test didn't open`);
       }
+      const sent = await inScreenshot(args.tabId, args);
       const started = Date.now();
-      const reply = await server.call(tool, args, { ms });
+      const reply = await server.call(tool, sent, { ms });
       const content = reply?.result?.content || [];
       const text = reply ? content.filter((c) => c.type === "text").map((c) => c.text).join("\n") || JSON.stringify(reply.error ?? "") : "(no answer)";
       const opened = /in a new tab: tab (\d+)/.exec(text);

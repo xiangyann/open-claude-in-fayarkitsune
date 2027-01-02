@@ -26,10 +26,12 @@ const userPlaybacks = new Map(); // tabId -> the request of a profile the user p
 
 function stopTab(tabId) {
   let running = 0;
+  const stop = { told: false }; // this press: whether a call has told Claude of it
   for (const request of [...runningRequests.values(), ...userPlaybacks.values()]) {
     if (request.tabId !== tabId && request.playbackTab !== tabId) continue;
     request.cancelled = true;
     request.stoppedByUser = true;
+    request.stop ||= stop;
     request.wake?.();
     running++;
   }
@@ -98,7 +100,8 @@ function emptyOutcome(outcome) {
 }
 
 toolHandlers.wait_for = async function (args, control, request) {
-  const { tabId, text } = args;
+  const { text } = args;
+  let { tabId } = args;
   if (typeof text !== "string" || !text.trim()) return errorResult("Error: text (the check to run) is required.");
   const changed = args.until === "changed";
   const seconds = clampNumber(args.timeout, WAIT_DEFAULT_S, 1, WAIT_MAX_S);
@@ -115,6 +118,7 @@ toolHandlers.wait_for = async function (args, control, request) {
     return blocked && errorResult(blockedSiteText(blocked, tabId));
   };
   for (;;) {
+    tabId = await tabNow(tabId, request);
     const reason = stopReason(tabId, request);
     if (reason) {
       if (request.stoppedByUser) throw new Error(reason);
@@ -210,6 +214,7 @@ toolHandlers.request_user_action = async function (args, control, request) {
   const removed = (removedId) => removedId === tabId && settle({ outcome: "closed" });
   chrome.tabs.onUpdated.addListener(updated);
   chrome.tabs.onRemoved.addListener(removed);
+  let goneTo = tabId; // the tab their page is in: another, if an add-on reopened it
   const shownIn = []; // the frames that show the request (0: the page itself)
   // Their turn: the page's dialogs are theirs to answer meanwhile, and on the
   // page they went on to, for a while after.
@@ -251,6 +256,14 @@ toolHandlers.request_user_action = async function (args, control, request) {
       const now = (await chrome.tabs.get(tabId).catch(() => null))?.url;
       if (now && now !== startUrl) loading = now;
     }
+    if (outcome === "navigated" || outcome === "closed" || outcome === "stopped") {
+      const reopened = await reopenedAs(tabId, request.deadline);
+      if (reopened !== null && !request.cancelled && isControlledNow(reopened)) {
+        goneTo = reopened;
+        movedOn = true;
+        return textResult(`The page went on in another tab ${after}, while the user was acting: they may have finished, or still be at it there. ${reopenedNote(tabId, reopened)} Take a screenshot there to check.`);
+      }
+    }
     switch (outcome) {
       case "done":
         return textResult(`The user pressed Done ${after}. Take a screenshot or read the page to see where things stand.`);
@@ -276,13 +289,12 @@ toolHandlers.request_user_action = async function (args, control, request) {
     chrome.tabs.onRemoved.removeListener(removed);
     for (const frame of shownIn) sendContentMessage(tabId, { type: "askUserDone", id }, 2000, frame).catch(() => {});
     // Dialogs are answered for Claude again, as before.
+    usersTurn.delete(tabId);
     if (movedOn) {
-      usersTurn.set(tabId, Date.now() + SHARED_DIALOG_WINDOW_MS);
-      setTimeout(() => reconsiderTab(tabId), SHARED_DIALOG_WINDOW_MS + 100);
-    } else {
-      usersTurn.delete(tabId);
+      usersTurn.set(goneTo, Date.now() + SHARED_DIALOG_WINDOW_MS);
+      setTimeout(() => reconsiderTab(goneTo), SHARED_DIALOG_WINDOW_MS + 100);
     }
-    const { kind } = await tabControl(tabId).catch(() => ({ kind: null }));
-    if (kind) callPageHooks(tabId, { answerUntil: dialogDeadline(tabId, kind), report: false }).catch(() => {});
+    const { kind } = await tabControl(goneTo).catch(() => ({ kind: null }));
+    if (kind) callPageHooks(goneTo, { answerUntil: dialogDeadline(goneTo, kind), report: false }).catch(() => {});
   }
 };

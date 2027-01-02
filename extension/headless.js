@@ -64,7 +64,8 @@ function takeHeadlessSettings(msg) {
 }
 
 // Its server is gone (the session was ended by force, say): nobody can close
-// this Firefox anymore, or see it. It ends with its last window.
+// this Firefox anymore, or see it. It ends with its last window. (On macOS it
+// may stay: the next server to start one ends it, see endOrphan there.)
 const HEADLESS_ALONE_MS = 15000;
 
 function quitIfAlone() {

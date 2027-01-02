@@ -19,6 +19,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const START_MS = 45000; // to start Firefox and get the extension connected
 const CLOSE_MS = 5000; // for Firefox to close by itself
+const CLEANUP_MS = 20000; // the most closing takes, files and all
 const RECONNECT_MS = 5000; // for the extension to come back after a drop
 const TEMP_PREFIX = "fayar-headless-";
 
@@ -49,6 +50,7 @@ const PREFS = {
 
 export const HEADLESS_DIR = path.join(os.homedir(), ".config", "open-claude-in-fayarkitsune", "headless");
 const SNAP_DIR = path.join(os.homedir(), "snap", "firefox", "common", "open-claude-in-fayarkitsune");
+let closing = Promise.resolve(); // this session's last one, until its things are gone
 const LOCK = path.join(HEADLESS_DIR, "in-use.json"); // while a Firefox has the kept profile
 
 // Firefox's program: `configured` (config.json's "firefox"), or where it's
@@ -112,6 +114,29 @@ function kill(child) {
   else child.kill("SIGKILL");
 }
 
+// The headless Firefoxes with that profile, in what ps lists.
+export function headlessWith(profile, list) {
+  return list.split("\n").map((line) => /^\s*(\d+)\s+(.*)$/.exec(line))
+    .filter((found) => found && `${found[2]} `.includes(" --headless ") && `${found[2]} `.includes(` --profile ${profile} `))
+    .map((found) => Number(found[1]));
+}
+
+// Ends the Firefox of a server that's gone: on macOS, one without windows may
+// go on. (On Windows, it ends with its last window: see quitIfAlone.)
+function endOrphan(profile) {
+  if (process.platform === "win32") return;
+  const list = spawnSync("ps", ["-axww", "-o", "pid=,command="], { encoding: "utf8", maxBuffer: 1e8 }).stdout || "";
+  for (const pid of headlessWith(profile, list)) {
+    try {
+      process.kill(pid, "SIGTERM");
+      for (let i = 0; i < 30 && alive(pid); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      if (alive(pid)) process.kill(pid, "SIGKILL");
+    } catch {
+      // (Gone already.)
+    }
+  }
+}
+
 async function removeDir(dir) {
   for (let i = 0; i < 12; i++) {
     try {
@@ -123,12 +148,17 @@ async function removeDir(dir) {
   }
 }
 
+// Resolves when the one this session closed last, if any, is gone.
+export const headlessClosed = () => closing;
+
 // Folders of headless browsers whose server ended without cleaning up.
 function removeLeftovers(dir) {
   try {
     for (const name of fs.readdirSync(dir)) {
       const pid = Number(new RegExp(`^${TEMP_PREFIX}(\\d+)-`).exec(name)?.[1]);
-      if (pid && pid !== process.pid && !alive(pid)) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      if (!pid || pid === process.pid || alive(pid)) continue;
+      endOrphan(path.join(dir, name, "profile"));
+      fs.rmSync(path.join(dir, name), { recursive: true, force: true });
     }
   } catch {
     // (Still in use: the next one gets it.)
@@ -156,13 +186,26 @@ function readLock() {
   }
 }
 
+// Whether its session still cleans up after it: that said when it began. (Not
+// just whether the session's process runs: after a crash, its number may be
+// another program's.)
+const cleansUp = ({ server, closingAt }) => Number.isInteger(server) && alive(server) && closingAt > Date.now() - CLEANUP_MS;
+
 // What has it open ("headless" or "sign-in"), or null.
 export function keptProfileInUse() {
   try {
-    const { pid, at, what } = readLock();
+    let lock = readLock();
+    const { pid, server, at, what, profile } = lock;
+    const runs = (number) => Number.isInteger(number) && alive(number);
+    if (what === "headless" && typeof profile === "string" && Number.isInteger(server) && !alive(server) && runs(pid)) endOrphan(profile);
+    // (Firefox has quit just now, maybe: its session is about to say so.)
+    if (!runs(pid) && !lock.closingAt && runs(server)) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      lock = readLock();
+    }
     // (Written before the computer last started: that program is gone,
     // whatever has its number now.)
-    if (Number.isInteger(pid) && alive(pid) && at > Date.now() - os.uptime() * 1000) return what === "sign-in" ? "sign-in" : "headless";
+    if ((runs(lock.pid) || cleansUp(lock)) && lock.at > Date.now() - os.uptime() * 1000) return lock.what === "sign-in" ? "sign-in" : "headless";
     fs.rmSync(LOCK, { force: true });
   } catch {
     // (None.)
@@ -170,14 +213,32 @@ export function keptProfileInUse() {
   return null;
 }
 
-function lockKeptProfile(what) {
+function lockKeptProfile(what, profile) {
   fs.mkdirSync(HEADLESS_DIR, { recursive: true, mode: 0o700 });
   const used = keptProfileInUse();
-  const write = (pid) => fs.writeFileSync(LOCK, JSON.stringify({ pid, at: Date.now(), what }), { mode: 0o600 });
+  const id = randomUUID();
+  // (A window to sign in outlives the session that opened it.)
+  const says = (pid, more = {}) => JSON.stringify({ id, pid, ...(what === "headless" ? { server: process.pid, profile } : {}), at: Date.now(), what, ...more });
+  const write = (pid) => fs.writeFileSync(LOCK, says(pid), { mode: 0o600 });
+  const cleaning = (pid) => {
+    try {
+      if (readLock().id === id) fs.writeFileSync(LOCK, says(pid, { closingAt: Date.now() }), { mode: 0o600 });
+    } catch {
+      // (Gone already.)
+    }
+  };
+  // (Not one that another session has taken since.)
+  const release = () => {
+    try {
+      if (readLock().id === id) fs.rmSync(LOCK, { force: true });
+    } catch {
+      // (Gone already.)
+    }
+  };
   if (!used) {
     try {
-      fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, at: Date.now(), what }), { flag: "wx", mode: 0o600 });
-      return { write, release: () => fs.rmSync(LOCK, { force: true }) };
+      fs.writeFileSync(LOCK, says(process.pid), { flag: "wx", mode: 0o600 });
+      return { write, cleaning, release };
     } catch (err) {
       if (err.code !== "EEXIST") throw err; // (another session, just now)
     }
@@ -198,6 +259,7 @@ function writePrefs(profile, downloads) {
 // in to sites. Without the extension and without remote control: Claude has
 // no part in it. It stays open when this server ends.
 export async function openToSignIn(firefox) {
+  await closing;
   const lock = lockKeptProfile("sign-in");
   try {
     const dirs = headlessDirs(firefox);
@@ -243,10 +305,11 @@ function allowUserScripts(profile, extensionDir, allowed) {
 // config }, userScripts, version, unknownOutcome, signal, onGone(why) }.
 export async function startHeadless(options) {
   const { firefox, kept, files, settings, userScripts, version, unknownOutcome, signal, onGone } = options;
+  await closing;
   const dirs = headlessDirs(firefox);
   fs.mkdirSync(dirs.temp, { recursive: true });
   removeLeftovers(dirs.temp);
-  const lock = kept ? lockKeptProfile("headless") : null;
+  const lock = kept ? lockKeptProfile("headless", path.join(dirs.kept, "profile")) : null;
   const home = kept ? dirs.kept : fs.mkdtempSync(path.join(dirs.temp, `${TEMP_PREFIX}${process.pid}-`));
   const profile = path.join(home, "profile");
   const pending = new Map(); // id -> { resolve, reject, timer, message, expiresAt }
@@ -256,6 +319,7 @@ export async function startHeadless(options) {
   let log = "";
   let control = null; // the BiDi connection
   let extension = null; // the extension's connection
+  let blocked = null; // the blocked sites, if the user changed them since the start
   let reconnectTimer = null;
   let ended = false;
   let connected; // resolves at the extension's first connection
@@ -282,6 +346,7 @@ export async function startHeadless(options) {
     extension = ws;
     clearTimeout(reconnectTimer);
     ws.send(JSON.stringify({ type: "server_hello", version }));
+    if (blocked) ws.send(JSON.stringify({ type: "headless_settings", blockedSites: blocked }));
     // Calls still open when the connection dropped: sent again, which the
     // extension answers without doing anything twice.
     for (const { message, expiresAt } of pending.values()) {
@@ -312,9 +377,17 @@ export async function startHeadless(options) {
   }
 
   // ---------- closing ----------
-  async function end(why) {
-    if (ended) return;
+  let ending = null;
+  function end(why) {
+    if (!ending) {
+      ending = cleanUp(why);
+      closing = ending.catch(() => {});
+    }
+    return ending;
+  }
+  async function cleanUp(why) {
     ended = true;
+    lock?.cleaning(child?.pid ?? process.pid);
     clearTimeout(reconnectTimer);
     rejectAll(`The headless Firefox closed${why ? ` (${why})` : ""}. ${unknownOutcome}`);
     if (child && child.exitCode === null && child.signalCode === null) {
@@ -448,8 +521,10 @@ export async function startHeadless(options) {
         if (extension?.readyState === WebSocket.OPEN) extension.send(JSON.stringify({ ...message, timeLeft: timeoutMs }));
       });
     },
-    // The user changed the blocked sites.
+    // The user changed the blocked sites. (Without a connection just now, it
+    // goes out at the next: see attach.)
     blockSites(blockedSites) {
+      blocked = blockedSites;
       if (extension?.readyState === WebSocket.OPEN) extension.send(JSON.stringify({ type: "headless_settings", blockedSites }));
     },
     stop: end,

@@ -153,7 +153,16 @@ await Promise.all([
     fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), what: "headless" }));
     const r = await T.call("start");
     check("one that another session holds does", failed(r) && /Another Claude session is using the kept profile/.test(allText(r)), allText(r));
-    fs.rmSync(lock);
+    const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+    fs.writeFileSync(lock, JSON.stringify({ id: "other", pid: gone, server: process.pid, at: Date.now(), closingAt: Date.now(), what: "headless" }));
+    const cleaning = await T.call("start");
+    check("nor one whose session still cleans up after its Firefox quit", failed(cleaning) && /Another Claude session is using the kept profile/.test(allText(cleaning)) && JSON.parse(fs.readFileSync(lock, "utf8")).id === "other", allText(cleaning));
+    fs.writeFileSync(lock, JSON.stringify({ id: "other", pid: gone, server: gone, at: Date.now(), what: "headless" }));
+    const before = await T.call("start");
+    check("one whose session and Firefox are both gone doesn't", TRIED.test(allText(before)) && !/Another Claude session/.test(allText(before)) && !fs.existsSync(lock), allText(before));
+    fs.writeFileSync(lock, JSON.stringify({ id: "other", pid: gone, server: process.pid, at: Date.now(), what: "headless" }));
+    const free = await T.call("start");
+    check("nor one whose session's number is another program's by now", TRIED.test(allText(free)) && !/Another Claude session/.test(allText(free)) && !fs.existsSync(lock), allText(free));
     await T.stop();
   })(),
   (async () => {

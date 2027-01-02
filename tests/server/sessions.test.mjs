@@ -36,6 +36,13 @@ async function scenario1() {
   const C = await startServer(makeHome(port));
   check("second and third servers become clients", /in use/.test(B.err) && /in use/.test(C.err) && /Connected to primary/.test(B.err + ""), B.err + C.err);
   check("a client's start doesn't touch the primary's pidfile", fs.readFileSync(pidOf(port), "utf8").trim() === String(A.pid));
+  ext.ws.send(JSON.stringify({ type: "headless_changed", on: false, blockedSites: { domains: ["a.example"] } }));
+  await sleep(200);
+  const late = await rawClient(port);
+  late.send({ type: "client_hello" });
+  const told = await late.find((m) => m.type === "headless_changed");
+  check("a session that connects later hears about headless browsing switched off and blocked sites", told?.on === false && told.blockedSites?.domains?.[0] === "a.example" && late.lines[0]?.type === "client_ack", JSON.stringify(late.lines));
+  late.sock.destroy();
   const mk = (X, tag) => X.call("set_config", { key: tag, value: tag });
   const outs = await Promise.all([mk(A, "A"), mk(B, "B"), mk(C, "C"), mk(B, "B2"), mk(C, "C2")]);
   const reqs = ext.reqs.filter((m) => m.tool === "set_config");

@@ -17,7 +17,7 @@ function world() {
     setTimeout, clearTimeout, Date, Promise, console,
     GROUP_TITLE: "Claude", GROUP_COLOR: "orange",
     ownTabs: new Set(), sharedTabs: new Set(), configForTabs: new Map(), tabOrigins: new Map(),
-    debugEvent() {}, saveTabConfig() {}, saveTabOrigins() {}, async saveSharedTabs() {},
+    async pageMoved() {}, workMoved() {}, async hookReopened() {}, debugEvent() {}, saveTabConfig() {}, saveTabOrigins() {}, async saveSharedTabs() {},
     withGroupLock: (task) => task(),
     async findClaudeGroup() { return GROUP; },
     async rememberGroup() {},

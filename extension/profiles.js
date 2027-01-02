@@ -14,6 +14,7 @@ const MAX_PROFILES = 100;
 const MAX_STEPS = 200;
 const MAX_CLAUDE_STEPS = MAX_STEPS - 1; // kept for each tab (a profile's start page is one more)
 const MAX_VALUE = 10000; // a longer text isn't kept
+const MAX_URL = 4000; // nor a longer address
 const STEP_WAIT_MS = 6000; // a step waits this long for its element
 const LIST_WAIT_MS = 1000; // before an arrow key in a field just filled in: its suggestions come
 const QUESTION_WAIT_MS = 3000; // a step's questions (confirm, prompt) come within this
@@ -111,8 +112,11 @@ function cleanAction(step) {
   if (!step || typeof step !== "object") return null;
   const { action } = step;
   if (action === "navigate") {
-    const url = text(step.url, 4000);
-    return url && /^https?:\/\//i.test(url) ? { action, url } : null;
+    const { url } = step;
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return null;
+    // (Cut, it would lead somewhere else: playing stops there.)
+    if (step.tooLong || url.length > MAX_URL) return URL.canParse(url) ? { action, url: `${new URL(url).origin}/`, tooLong: true } : null;
+    return { action, url };
   }
   const target = cleanAnchor(step.target);
   if (CLICK_STEPS.has(action)) {
@@ -162,36 +166,55 @@ function cleanProfile(profile) {
   };
 }
 
-async function readProfiles() {
-  try {
-    const { [PROFILES_KEY]: list } = await chrome.storage.local.get(PROFILES_KEY);
-    return Array.isArray(list) ? list.map(cleanProfile).filter(Boolean) : [];
-  } catch {
-    return [];
-  }
+async function loadProfiles() {
+  const { [PROFILES_KEY]: list } = await chrome.storage.local.get(PROFILES_KEY);
+  return Array.isArray(list) ? list.map(cleanProfile).filter(Boolean) : [];
 }
 
-async function writeProfiles(list) {
-  await chrome.storage.local.set({ [PROFILES_KEY]: list.slice(0, MAX_PROFILES) });
+const readProfiles = () => loadProfiles().catch(() => []);
+
+// One change at a time: each reads the whole list and writes it back.
+// change(list) resolves to { list } to write, and what else it answers. (A
+// list that can't be read isn't written over.)
+let profilesLock = Promise.resolve();
+function changeProfiles(change) {
+  const run = profilesLock.then(async () => {
+    const { list, ...answer } = change(await loadProfiles());
+    if (list) await chrome.storage.local.set({ [PROFILES_KEY]: list.slice(0, MAX_PROFILES) });
+    return answer;
+  });
+  profilesLock = run.catch(() => {});
+  return run;
 }
 
 // A profile by name (case and spaces don't matter).
 const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 // Saves a profile, in place of one of the same name and author (unless
-// replace is false: an import doesn't replace what's there).
-async function storeProfile(profile, { replace = true } = {}) {
-  const list = await readProfiles();
+// replace is false: then that's an error, with clash: true).
+function storeProfile(profile, { replace = true } = {}) {
+  return changeProfiles((list) => storedIn(list, profile, replace));
+}
+
+function storedIn(list, profile, replace) {
   const clash = list.find((p) => sameName(p.name, profile.name));
-  if (clash && !replace) return { error: `A profile is already called "${clash.name}".` };
   if (clash && clash.by !== profile.by) {
     return { error: `A profile ${clash.by === "user" ? "the user recorded" : "Claude saved"} is already called "${clash.name}": choose another name.` };
   }
+  if (clash && !replace) return { error: `A profile is already called "${clash.name}".`, clash: true };
   if (!clash && list.length >= MAX_PROFILES) return { error: `There are ${MAX_PROFILES} profiles already: the user can delete some in the toolbar popup.` };
   // (Saved again without a description: the one it had stays.)
   const kept = { ...profile, id: clash?.id || profile.id, description: profile.description || clash?.description || "" };
-  await writeProfiles(clash ? list.map((p) => (p === clash ? kept : p)) : [...list, kept]);
-  return { profile: kept, replaced: Boolean(clash) };
+  return { list: clash ? list.map((p) => (p === clash ? kept : p)) : [...list, kept], profile: kept, replaced: Boolean(clash) };
+}
+
+// What a profile's steps don't hold because it was too long, if anything.
+function tooLongNotes(steps) {
+  const long = steps.filter((step) => step.tooLong);
+  return [
+    long.some((step) => step.action !== "navigate") ? `A text of more than ${MAX_VALUE} characters isn't kept: playing stops there.` : "",
+    long.some((step) => step.action === "navigate") ? `An address of more than ${MAX_URL} characters isn't kept: playing stops there.` : "",
+  ].filter(Boolean);
 }
 
 function startUrlOf(profile) {
@@ -212,7 +235,7 @@ function describeAction(step) {
   const held = step.modifiers ? `${step.modifiers}+` : "";
   const notKept = step.sensitive ? " (the user's own input)" : step.tooLong ? " (a text too long to keep)" : "";
   switch (step.action) {
-    case "navigate": return `go to ${step.url}`;
+    case "navigate": return step.tooLong ? `go to a page of ${hostOf(step.url)} (its address is too long to keep)` : `go to ${step.url}`;
     case "left_click": return `${held}click ${what}`;
     case "double_click": return `${held}double-click ${what}`;
     case "right_click": return `${held}right-click ${what}`;
@@ -251,6 +274,7 @@ async function startRecording(tabId) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab || !/^https?:\/\//i.test(tab.url || "")) return { error: "Only web pages can be recorded: open one in this tab first." };
   if (!isControlledNow(tabId)) return { error: NOT_SHARED };
+  if (tab.url.length > MAX_URL) return { error: "This page's address is too long to keep in a profile: start from another page." };
   recording = { tabId, steps: [{ action: "navigate", url: tab.url }], startedAt: Date.now() };
   await saveRecording();
   setRecordingBadge(tabId, true);
@@ -277,11 +301,12 @@ function recordingNote(left) {
   return [
     tabId < 0 ? "Firefox was closed since, so it can't go on: save what there is, or discard it." : "",
     ...Object.keys(LEFT_OUT).map((what) => (left[what] ? LEFT_OUT[what] : "")),
-    steps.some((step) => step.tooLong) ? `A text of more than ${MAX_VALUE} characters isn't kept: playing stops there.` : "",
+    ...tooLongNotes(steps),
   ].filter(Boolean).join(" ");
 }
 
-async function stopRecording({ save, name, description }) {
+// replace: the user was told that they have one of that name, and saved again.
+async function stopRecording({ save, name, description, replace }) {
   await profilesReady;
   if (!recording) return { error: "Nothing is being recorded." };
   const { tabId, steps } = recording;
@@ -290,7 +315,8 @@ async function stopRecording({ save, name, description }) {
     const profile = cleanProfile({ name, description, by: "user", steps });
     if (!profile && !name?.trim()) return { error: "Give the profile a name." };
     if (!profile || profile.steps.length < 2) return { error: `Nothing was recorded but the start page.${note ? ` ${note}` : ""}` };
-    const stored = await storeProfile(profile);
+    const stored = await storeProfile(profile, { replace: replace === true });
+    if (stored.clash) return { clash: true, error: `You already have a profile called "${profile.name}". Save again to replace it, or choose another name.` };
     if (stored.error) return stored;
   }
   recording = null;
@@ -343,7 +369,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // An editor written in again, all of its text with it.
         const before = steps.findLastIndex((other) => other.action === "fill" && other.target.css === step.target.css);
         if (before > 0) steps.splice(before, 1);
-      } else if (step.action === "navigate" && steps.at(-1)?.url === step.url) {
+      } else if (step.action === "navigate" && isSamePage(steps.at(-1), step)) {
         return; // (noticed already: see onUpdated below)
       } else if (step.action === "key" && steps.at(-1)?.action === "key" && /^(shift\+)?(Arrow|Space$|Home$|End$)|^\D$/.test(step.key) &&
         steps.at(-1).key === step.key && steps.at(-1).target?.css === step.target?.css && !steps.at(-1).answers && (steps.at(-1).repeat || 1) < 100) {
@@ -379,15 +405,43 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "recordLeftOut" && Object.hasOwn(LEFT_OUT, msg.what)) profilesReady.then(() => leaveOut(sender.tab.id, msg.what));
 });
 
-function leaveOut(tabId, what) {
+function leaveOut(tabId, what, value = true) {
   if (recording?.tabId !== tabId || recording[what] || !isControlledNow(tabId)) return;
-  recording[what] = true;
+  recording[what] = value;
   saveRecording();
 }
 
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.openerTabId !== undefined && !/^about:(newtab|home)/.test(tab.url || "")) profilesReady.then(() => leaveOut(tab.openerTabId, "newTab"));
+  if (tab.openerTabId === undefined || /^about:(newtab|home)/.test(tab.url || "")) return;
+  profilesReady.then(() => leaveOut(tab.openerTabId, "newTab", tab.id));
 });
+
+// Whether the user records here, also in the new tab of one being reopened.
+const isRecordedTab = (tabId) => Boolean(recording) && (recording.tabId === tabId || reopenedTabs.get(recording.tabId)?.tabId === tabId);
+
+// Another add-on reopened a tab's page in a new tab (see takeOver in
+// background.js): a recording goes on there, and what Claude did stays known.
+async function pageMoved(oldId, newId) {
+  await profilesReady;
+  // (Those from before it closed, one noted since, and any in the new tab.)
+  const all = [...(closedSteps.get(oldId) || []), ...(claudeSteps.get(oldId) || []), ...(claudeSteps.get(newId) || [])];
+  closedSteps.delete(oldId);
+  if (all.length) {
+    claudeSteps.delete(oldId);
+    claudeSteps.set(newId, lastSteps(all));
+    saveClaudeSteps();
+  }
+  if (recording?.tabId !== oldId) return;
+  recording.tabId = newId;
+  if (recording.newTab === newId) delete recording.newTab; // (not one the user went on in)
+  saveRecording();
+  setRecordingBadge(newId, true);
+  chrome.tabs.sendMessage(newId, { type: "record", on: true }, { frameId: 0 }).catch(() => {});
+  reconsiderTab(newId);
+  const url = (await chrome.tabs.get(newId).catch(() => null))?.url;
+  // (The user may have stopped recording meanwhile.)
+  if (url && recording?.tabId === newId && opening === withoutHash(url)) addOpened(url);
+}
 
 const isLetter = (step) => step?.action === "key" && [...(step.key || "")].length === 1;
 
@@ -413,9 +467,12 @@ chrome.webRequest.onBeforeRequest.addListener((details) => {
 
 function addOpened(url) {
   opening = arrived = null;
-  if (!isControlledNow(recording.tabId) || recording.steps.at(-1)?.url === url) return;
-  addStep({ action: "navigate", url });
+  const step = cleanStep({ action: "navigate", url });
+  if (!step || !isControlledNow(recording.tabId) || isSamePage(recording.steps.at(-1), step)) return;
+  addStep(step);
 }
+
+const isSamePage = (last, step) => last?.url === step.url && last.tooLong === step.tooLong;
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (recording?.tabId !== tabId) return;
@@ -426,8 +483,14 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (opening === withoutHash(info.url)) addOpened(info.url);
 });
 
+// (Kept a while: the tab may turn out reopened, see pageMoved.)
+const closedSteps = new Map();
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (claudeSteps.delete(tabId)) saveClaudeSteps();
+  if (!claudeSteps.has(tabId)) return;
+  closedSteps.set(tabId, claudeSteps.get(tabId));
+  setTimeout(() => closedSteps.delete(tabId), 30000);
+  claudeSteps.delete(tabId);
+  saveClaudeSteps();
 });
 
 // --- What Claude did (for record_profile's save) ---
@@ -438,9 +501,16 @@ function focusAnchor(tabId) {
   return sendContentMessage(tabId, { type: "anchorOfFocus" }, 2000).catch(() => null);
 }
 
+function lastSteps(all) {
+  const list = all.slice(-MAX_CLAUDE_STEPS);
+  if (list.length < all.length) list[0] = { ...list[0], cut: true };
+  return list;
+}
+
 // After a tool that set request.profileStep went well (see runInTab), or one
 // that acted in a frame (request.frameStep) or dragged something (dragStep),
-// which profiles don't keep. `url` is the page it was done on.
+// which profiles don't keep, or did what no step can be made of (lostStep).
+// `url` is the page it was done on.
 function noteClaudeStep(tabId, request, url = "") {
   const asked = request.dialogAnswers || [];
   const step = cleanStep(request.profileStep && {
@@ -449,12 +519,11 @@ function noteClaudeStep(tabId, request, url = "") {
     questions: asked.map((d) => d.question),
     onNext: asked.length - 1 - asked.findLastIndex((d) => withoutHash(d.url) === withoutHash(url)),
   });
-  if (!step && !request.frameStep && !request.dragStep) return;
+  const lost = !step && !request.frameStep && !request.dragStep;
+  if (lost && !request.lostStep && !request.profileStep) return;
   profilesReady.then(() => {
-    const all = [...(claudeSteps.get(tabId) || []), { session: request.session, url, step, ...(request.dragStep ? { drag: true } : {}), ...(step && request.profileStep.back ? { back: true } : {}) }];
-    const list = all.slice(-MAX_CLAUDE_STEPS);
-    if (list.length < all.length) list[0] = { ...list[0], cut: true };
-    claudeSteps.set(tabId, list);
+    const all = [...(claudeSteps.get(tabId) || []), { session: request.session, url, step, ...(request.dragStep ? { drag: true } : {}), ...(lost ? { lost: true } : {}), ...(step && request.changedStep ? { changed: true } : {}), ...(step && request.profileStep.back ? { back: true } : {}) }];
+    claudeSteps.set(tabId, lastSteps(all));
     saveClaudeSteps();
   });
 }
@@ -463,15 +532,17 @@ function noteClaudeStep(tabId, request, url = "") {
 
 // The element a step is for, as a ref: waits for it to appear. One that came
 // up as the user pointed at something or scrolled, and isn't there now, is
-// brought up the same way.
-async function findStep(tabId, step, request, control) {
+// brought up the same way. page: { tabId, control }, and whyNot() (see
+// playProfile).
+async function findStep(page, step, request) {
   const anchor = step.target;
   const until = Math.min(Date.now() + STEP_WAIT_MS, request.deadline - 2000);
   let last = null;
   let looked = 0;
   while (Date.now() < until) {
-    const reason = stopReason(tabId, request);
+    const reason = await page.whyNot();
     if (reason) return { error: reason };
+    const { tabId, control } = page;
     const left = until - Date.now();
     const bring = step.scroll || (step.hover && !looked);
     const resp = await sendContentMessage(tabId, { type: "findAnchor", anchor, waitMs: Math.min(left, bring ? 700 : 2000) }, left + 1000).catch(() => null);
@@ -499,6 +570,22 @@ const nextPageAnswers = new Map(); // tabId -> { answers, until }: for the quest
 // place in the profile -> the value to use there (see givenValues).
 async function playProfile(profile, tabId, request, control, values = new Map()) {
   const steps = profile.steps;
+  // Why it can't go on, or null: asked again right before acting, as the page
+  // can be another by then. First, if another add-on reopened the page in a
+  // new tab (see reopenedAs), it goes on there.
+  const whyNot = async () => {
+    const now = await tabNow(tabId, request);
+    if (now !== tabId) {
+      tabId = now;
+      control = await tabControl(tabId);
+    }
+    const reason = stopReason(tabId, request);
+    if (reason) return reason;
+    // A site the user blocked is Claude's to keep away from, not the user's.
+    if (request.playbackTab) return null;
+    const blocked = blockedSiteOf((await chrome.tabs.get(tabId).catch(() => null))?.url);
+    return blocked ? blockedSiteText(blocked, tabId).replace(/^Error: /, "") : null;
+  };
   request.playing = true; // (see form_input)
   let armed = false;
   let actedAt = 0; // when the step before was done; 0 if it had nothing to do
@@ -526,7 +613,7 @@ async function playProfile(profile, tabId, request, control, values = new Map())
     const newPage = took === "page";
     const until = Math.min(actedAt + (newPage ? MAX_REACTION_MS : Math.min(2 * took + 2000, MAX_REACTION_MS)), request.deadline - 2000);
     await waitFor(request, newPage ? 0 : Math.min(actedAt + took, until) - Date.now());
-    while (Date.now() < until && !stopReason(tabId, request)) {
+    while (Date.now() < until && !(await whyNot())) {
       const seen = await sendContentMessage(tabId, { type: "pageChanged", newPage }, 2000).catch(() => null);
       if (seen?.changed) return;
       await waitFor(request, 150);
@@ -539,51 +626,61 @@ async function playProfile(profile, tabId, request, control, values = new Map())
     }
     return { done: steps.length };
   } finally {
+    if (armed) await whyNot().catch(() => {}); // (in the tab where the page is now)
     await setAnswers();
   }
 
   // Resolves to why it stops there (or { why, needsUser }), or null.
   async function playStep(step, i) {
-    const reason = stopReason(tabId, request);
+    const reason = await whyNot();
     if (reason) return reason;
     request.onStep?.(i, steps.length);
-    // A site the user blocked is Claude's to keep away from, not the user's.
-    if (!request.playbackTab) {
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
-      const blocked = tab && blockedSiteOf(tab.url);
-      if (blocked) return blockedSiteText(blocked, tabId).replace(/^Error: /, "");
-    }
     if (step.sensitive || step.answers?.includes("text")) {
       return { needsUser: true, why: `this step needs the user's own input (${describeStep(step)}), which profiles don't keep` };
     }
-    if (step.tooLong) return `this step's text is too long to be kept in a profile (${describeStep(step)})`;
+    if (step.tooLong) return `this step's ${step.action === "navigate" ? "address" : "text"} is too long to be kept in a profile (${describeStep(step)})`;
     let result = null;
     request.fellShort = null;
     try {
       let ref = null;
       await letPageReact(step.wait);
-      if (step.target) {
-        const found = await findStep(tabId, step, request, control);
-        if (found.error) return found.error;
-        ref = found.ref;
-        // (A switch that's as it should be already.)
-        if (step.state && found.state === step.state) {
-          actedAt = 0;
-          return null;
+      const typing = step.action === "type" || step.action === "key";
+      // Looked up again if its page was replaced by another (reopened in a new
+      // tab, say) before the step could be done there.
+      for (let tries = 1; ; tries++) {
+        const lookedIn = tabId;
+        if (step.target) {
+          const found = await findStep({ whyNot, get tabId() { return tabId; }, get control() { return control; } }, step, request);
+          if (found.error) return found.error;
+          ref = found.ref;
+          // (A switch that's as it should be already.)
+          if (step.state && found.state === step.state) {
+            actedAt = 0;
+            return null;
+          }
         }
+        await setAnswers(step);
+        if (typing && /^(shift\+)?Arrow/.test(step.key) && steps[i - 1]?.action === "fill") await waitFor(request, LIST_WAIT_MS);
+        // Typing and keys go to the focused element: the step's own.
+        const focused = typing && ref
+          ? await sendContentMessage(tabId, { type: "focusRef", ref, afresh: step.empty === true }, 2000).catch(() => null)
+          : { focused: true };
+        const noLonger = await whyNot();
+        if (noLonger) return noLonger;
+        if (tabId === lookedIn) {
+          if (focused?.error) return focused.error;
+          if (focused?.focused) break;
+        }
+        if (tries === 3) return "the page kept changing, so this step wasn't done";
       }
-      await setAnswers(step);
       if (step.action === "navigate") {
         result = await toolHandlers.navigate({ tabId, url: step.url }, control, request);
       } else if (CLICK_STEPS.has(step.action)) {
         result = await toolHandlers.computer({ tabId, action: step.action, ref, spot: step.spot, ...(step.modifiers ? { modifiers: step.modifiers } : {}) }, control, request);
       } else if (step.action === "fill") {
-        result = await toolHandlers.form_input({ tabId, ref, value: values.get(i) ?? step.values ?? step.value }, control, request);
+        // (choices: another value for a list that takes several is all of them.)
+        result = await toolHandlers.form_input({ tabId, ref, value: values.get(i) ?? step.values ?? step.value, choices: Boolean(step.values) }, control, request);
       } else {
-        if (/^(shift\+)?Arrow/.test(step.key) && steps[i - 1]?.action === "fill") await waitFor(request, LIST_WAIT_MS);
-        // Typing and keys go to the focused element: the step's own.
-        const focused = ref && await sendContentMessage(tabId, { type: "focusRef", ref, afresh: step.empty === true }, 2000).catch(() => null);
-        if (focused?.error) return focused.error;
         result = step.action === "type"
           ? await toolHandlers.computer({ tabId, action: "type", text: values.get(i) ?? step.text }, control, request)
           : await toolHandlers.computer({ tabId, action: "key", text: step.key, ...(step.repeat ? { repeat: step.repeat } : {}) }, control, request);
@@ -602,6 +699,7 @@ async function playProfile(profile, tabId, request, control, values = new Map())
     let cancels = (step.answers || []).filter((answer) => answer === "cancel").length;
     const until = Date.now() + (step.onNext ? STEP_WAIT_MS : step.answers ? QUESTION_WAIT_MS : 0);
     for (;;) {
+      const stopped = await whyNot(); // (first: the page may be in another tab by now)
       const seen = await callPageHooks(tabId, {});
       for (const dialog of seen?.dialogs || []) {
         (request.dialogs ||= []).push(dialog);
@@ -609,7 +707,7 @@ async function playProfile(profile, tabId, request, control, values = new Map())
           return `the page asked "${redactString(String(dialog.message ?? "").slice(0, 200))}", which the profile has no answer for, and got Cancel`;
         }
       }
-      if (!(seen?.waiting || nextPageAnswers.has(tabId)) || Date.now() >= until || stopReason(tabId, request)) return null;
+      if (!(seen?.waiting || nextPageAnswers.has(tabId)) || Date.now() >= until || stopped) return null;
       await waitFor(request, 200);
     }
   }
@@ -632,22 +730,32 @@ function playedText(profile, outcome) {
 async function playForUser(profileId, tabId) {
   await profilesReady;
   if (userPlaybacks.has(tabId)) return { error: "A profile is already playing in this tab." };
-  const profile = (await readProfiles()).find((p) => p.id === profileId);
-  if (!profile) return { error: "That profile is gone." };
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab) return { error: "That tab is gone." };
-  if (!isControlledNow(tabId)) return { error: NOT_SHARED };
   const request = {
     session: "user", serverVersion: null, resent: false, cancelled: false,
     deadline: Date.now() + USER_PLAY_MS, budget: USER_PLAY_MS, playbackTab: tabId, tabId,
-    progress: { name: profile.name, step: 0, total: profile.steps.length },
+    progress: { name: "", step: 0, total: 0 },
   };
+  userPlaybacks.set(tabId, request); // at once: a second click on Play finds it
+  const no = (error) => {
+    userPlaybacks.delete(tabId);
+    return { error };
+  };
+  const profile = (await readProfiles()).find((p) => p.id === profileId);
+  if (!profile) return no("That profile is gone.");
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return no("That tab is gone.");
+  if (!isControlledNow(tabId)) return no(NOT_SHARED);
+  request.progress = { name: profile.name, step: 0, total: profile.steps.length };
   request.onStep = (i, total) => {
     request.progress = { name: profile.name, step: i + 1, total };
     showPlaying();
   };
   const showPlaying = () => chrome.tabs.sendMessage(tabId, { type: "glow", mode: "show", label: `Playing "${profile.name}" (step ${request.progress.step} of ${request.progress.total})` }, { frameId: 0 }).catch(() => {});
-  userPlaybacks.set(tabId, request);
+  request.onMoved = (now) => {
+    userPlaybacks.delete(tabId);
+    tabId = now;
+    userPlaybacks.set(tabId, request);
+  };
   const keepGlowing = setInterval(showPlaying, 2000);
   (async () => {
     let outcome;
@@ -766,8 +874,8 @@ toolHandlers.record_profile = async function (args, control, request) {
       const { given, error } = givenValues(profile, args.values && typeof args.values === "object" ? args.values : {});
       if (error) return errorResult(error);
       const outcome = await playProfile(profile, args.tabId, request, control, given);
-      request.profileStep = null; // (its last step isn't one of Claude's own to save)
-      request.frameStep = false;
+      // (Its last step isn't one of Claude's own to save.)
+      Object.assign(request, { profileStep: null, frameStep: false, dragStep: false, lostStep: false, changedStep: false, fellShort: null });
       if (request.stoppedByUser) throw new Error("the user pressed Stop");
       const textOut = playedText(profile, outcome);
       return outcome.stoppedAt === undefined ? textResult(textOut) : errorResult(textOut);
@@ -783,10 +891,14 @@ toolHandlers.record_profile = async function (args, control, request) {
       const kept = done.filter((e) => e.step);
       const drags = done.filter((e) => e.drag).length;
       const dragsNote = drags ? ` You dragged something ${drags === 1 ? "once" : `${drags} times`}, which profiles don't keep.` : "";
-      const inFrames = done.length - kept.length - drags;
+      const lost = done.filter((e) => e.lost).length;
+      const lostNote = lost ? ` ${lost} of your actions (a click or keys on something that can't be found again, say) couldn't be kept.` : "";
+      const changed = done.filter((e) => e.changed).length;
+      const changedNote = changed ? ` The page made something else of ${changed === 1 ? "a value" : `${changed} values`} you set with form_input: playing stops there if it does so again.` : "";
+      const inFrames = done.length - kept.length - drags - lost;
       const framesNote = inFrames ? ` ${inFrames} of your actions ${inFrames === 1 ? "was" : "were"} inside a frame of the page, which profiles don't keep.` : "";
       if (!kept.length || (kept.length === 1 && kept[0].step.action === "navigate")) {
-        return errorResult(`Error: nothing to save: you haven't clicked, typed or filled in anything in tab ${args.tabId} in this conversation${from >= 0 ? " since your last navigate there" : ""}.${framesNote}${dragsNote}`);
+        return errorResult(`Error: nothing to save: you haven't clicked, typed or filled in anything in tab ${args.tabId} in this conversation${from >= 0 ? " since your last navigate there" : ""}.${framesNote}${dragsNote}${lostNote}`);
       }
       const cutNote = from < 0 && claudeSteps.get(args.tabId)[0].cut ? ` Only your last ${MAX_CLAUDE_STEPS} actions in the tab are remembered, so the beginning is missing.` : "";
       const steps = kept.map((e) => e.step);
@@ -796,8 +908,8 @@ toolHandlers.record_profile = async function (args, control, request) {
       const stored = await storeProfile(profile);
       if (stored.error) return errorResult(`Error: ${stored.error}`);
       const listing = profile.steps.map((s, i) => `${i + 1}. ${describeStep(s)}`).join("\n");
-      const longNote = profile.steps.some((s) => s.tooLong) ? ` A text of more than ${MAX_VALUE} characters isn't kept, and playing stops there.` : "";
-      const missing = cutNote || framesNote || dragsNote || longNote ? `\n\nIt's incomplete:${cutNote}${framesNote}${dragsNote}${longNote} Tell the user; when you play it, do the missing part by hand.` : "";
+      const longNote = tooLongNotes(profile.steps).map((note) => ` ${note}`).join("");
+      const missing = cutNote || framesNote || dragsNote || lostNote || changedNote || longNote ? `\n\nIt's incomplete:${cutNote}${framesNote}${dragsNote}${lostNote}${changedNote}${longNote} Tell the user; when you play it, do the missing part by hand.` : "";
       return textResult(`${stored.replaced ? "Replaced" : "Saved"} the profile "${profile.name}" (${profile.steps.length} steps):\n${listing}${missing}`);
     }
     default:
@@ -849,13 +961,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await openSetupPage();
         return { ok: true };
       case "profiles:stopPlaying":
-        stopTab(msg.tabId);
+        // (Over already: that Stop isn't for what Claude does next.)
+        if (userPlaybacks.has(msg.tabId)) stopTab(msg.tabId);
         return { ok: true };
-      case "profiles:delete": {
-        const list = await readProfiles();
-        await writeProfiles(list.filter((p) => p.id !== msg.id));
+      case "profiles:delete":
+        await changeProfiles((list) => ({ list: list.filter((p) => p.id !== msg.id) }));
         return { ok: true };
-      }
       case "profiles:export": {
         const list = await readProfiles();
         const chosen = msg.id ? list.filter((p) => p.id === msg.id) : list;

@@ -19,7 +19,7 @@ function world({ fit = 1 } = {}) {
     async focusAnchor() { return null; }, noteClaudeStep() {}, blockedSiteOf() { return null; },
     TOOLS_ON_BLOCKED_SITES: new Set(["navigate", "tabs_close_mcp", "tabs_release", "set_tab_focus"]),
     TOOLS_AFTER_STOP: new Set(["tabs_close_mcp", "tabs_release", "set_tab_focus"]),
-    blockedSitesReady: Promise.resolve(), takeStop: () => false,
+    blockedSitesReady: Promise.resolve(), takeStop: () => false, reopenedTabs: new Map(),
     debugEvent() {},
     settingsFor: () => ({ humanize: false, humanize_speed: "natural" }),
     view: { fit, zoom: 1, width: 1000, height: 800, imageWidth: Math.round(1000 * fit), imageHeight: Math.round(800 * fit) },
@@ -234,6 +234,7 @@ function tabWorld() {
     TOOLS_ON_BLOCKED_SITES: new Set(["navigate", "tabs_close_mcp", "tabs_release", "set_tab_focus"]),
     TOOLS_AFTER_STOP: new Set(["tabs_close_mcp", "tabs_release", "set_tab_focus"]),
     blockedSitesReady: Promise.resolve(), blockedSiteOf: () => null, takeStop: () => false, noteClaudeStep() {},
+    reopenedTabs: new Map(),
   });
   run(ctx, [
     take(bg, "function textResult(text) {"),
